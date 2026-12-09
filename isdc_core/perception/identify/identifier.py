@@ -1,4 +1,4 @@
-﻿"""
+"""
 Stage 2 Identify and Confirm Module for ISDC 2027 Perception Subsystem.
 Takes Stage 1 candidate bounding box crops, performs:
 1. Geometric and photometric feature verification for known targets (cone, table, battery).
@@ -7,6 +7,7 @@ Takes Stage 1 candidate bounding box crops, performs:
 4. GPS estimation and structured observation tagging for the 15-minute post-flight report.
 """
 
+from collections import deque
 from typing import List, Dict, Any, Optional, Tuple
 import cv2
 import numpy as np
@@ -21,11 +22,12 @@ class CandidateIdentifier:
     def __init__(
         self,
         auto_confirm_threshold: float = 0.82,
-        min_crop_resolution: int = 16
+        min_crop_resolution: int = 16,
+        max_observations: int = 500,
     ):
         self.auto_confirm_threshold = auto_confirm_threshold
         self.min_crop_resolution = min_crop_resolution
-        self.confirmed_observations: List[Dict[str, Any]] = []
+        self.confirmed_observations: Any = deque(maxlen=max_observations)
 
     def verify_known_geometry(self, crop: np.ndarray, initial_label: str) -> Tuple[str, float, Dict[str, Any]]:
         """
@@ -61,8 +63,10 @@ class CandidateIdentifier:
                 "has_reflective_band": bool(has_reflective_band)
             })
 
-        # 2. Cyan / Royal Blue Tool or Canister Verification
-        if (80 <= mean_hue <= 135 and mean_sat > 50) or "cyan" in initial_label or "blue" in initial_label:
+        # 2. Cyan / Royal Blue Tool or Canister Verification (require actual blue > red channel dominance)
+        mean_b = float(np.median(crop[:, :, 0]))
+        mean_r = float(np.median(crop[:, :, 2]))
+        if ((80 <= mean_hue <= 135 and mean_sat >= 42) or "cyan" in initial_label or "blue" in initial_label) and mean_b > mean_r + 6.0:
             return ("cyan_blue_tool", 0.92, {
                 "verified_type": "tool_or_sample_canister",
                 "mean_hue": round(mean_hue, 1),

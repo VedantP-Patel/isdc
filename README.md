@@ -63,12 +63,12 @@ python -m pytest tests -v
 ### Mode 1: ISDC 2027 Competition Mode (Manual + Advisory Assistant)
 ```powershell
 # Offline bench simulation on Windows (webcam/fallback + mock telemetry):
-python scripts/run_isdc_competition.py --mock-telemetry --layout pip
+python scripts/run_isdc_competition.py --mock-telemetry --mission-profile science --layout pip
 
-# Live onboard Raspberry Pi headless logging (used by systemd service):
-python scripts/run_isdc_competition.py --headless
+# Live onboard Raspberry Pi headless logging + optional local LAN HUD stream (port 8080):
+python scripts/run_isdc_competition.py --headless --stream-hud --post-flight-rescan
 ```
-- **Interactive Hotkeys:** `1` / `2` / `3` (bookmark Science Zone 1–3), `b` / `a` (Solar Before / After photo), `d` (toggle `30 cm` drop reticle), `c` / `r` (confirm/reject candidate), `w` / `s` (adjust mock altitude), `q` or `ESC` (save evidence + 15-min Mars presentation pack).
+- **Interactive Hotkeys:** `1` / `2` / `3` (bookmark Science Zone 1–3), `b` / `a` (Solar Before / After photo), `d` (toggle `30 cm` drop reticle), `c` / `r` (confirm/reject candidate), `w` / `s` (adjust mock altitude), `q` or `ESC` (save evidence + 15-min Mars presentation pack + solar diff & 50 m map).
 
 ### Mode 2: Personal Autonomous Mode (Personal R&D / SITL ONLY)
 ```powershell
@@ -77,18 +77,26 @@ python scripts/run_isdc_autonomous.py --mission science --confirm-not-isdc-compe
 python scripts/run_isdc_autonomous.py --mission tech --confirm-not-isdc-competition --dry-run
 ```
 
-### Live Webcam & Proxy Flight Benchmarks
+### Simulations, Benchmarks & Gazebo 3D Arena
 ```powershell
-python scripts/run_live_webcam.py
+# Unified end-to-end stress + Science/Tech + fault-drill simulation:
+python scripts/run_full_simulation.py
+
+# Proxy flight & synthetic dataset benchmarks:
 python scripts/benchmark_proxy_flight.py
-python scripts/hw_discovery.py
+python scripts/benchmark_baselines.py
+python scripts/run_mock_mission.py
+python isdc_core/perception/benchmarks/benchmark_suite.py
 ```
+For **ROS 2 + Gazebo 3D simulation (`sim_ros2/`)** commands and a plain-language explanation of every file across Python, C++, SDF, and ESP Arduino code, see [docs/simulation_and_gazebo_guide.md](docs/simulation_and_gazebo_guide.md).
 
 ---
 
 ## 4. Documentation Index
 
 - [Architecture & Isolation](docs/architecture.md)
+- [Simulation, Gazebo & Multi-Language Code Guide](docs/simulation_and_gazebo_guide.md)
+- [ROS 2 & Gazebo Workspace README](sim_ros2/README.md)
 - [Requirements Specification (ISDC 2027 Aligned)](docs/requirements.md)
 - [Hardware Baseline & Assumptions](docs/assumptions.md)
 - [Risk Register & Mitigations](docs/risks.md)

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Stage 1 Dual-Stream Anomaly and Physical Geometry Detector for ISDC 2027.
 Finds candidate objects on Mars-like terrain ("Sproscape") across low-quality drone imagery:
 1. Stream A (Chromatic & Luminance Outliers): Saturated targets (orange cones, yellow markers, cyan/blue tools, chalk zones, instrument boxes).
@@ -63,9 +63,10 @@ class AnomalyCueDetector(BaseDetector):
             if any(cm < center_mean * 0.75 for cm in corner_means):
                 is_curved_vignette = True
 
+        already_denoised = bool(metadata and metadata.custom.get("already_denoised", False))
         if is_curved_vignette:
             mask = get_fisheye_mask(h, w, margin_ratio=0.08)
-            denoised = remove_analog_transmission_noise(frame)
+            denoised = frame if already_denoised else remove_analog_transmission_noise(frame)
         else:
             mask = np.zeros((h, w), dtype=np.uint8)
             margin = 4
@@ -74,9 +75,10 @@ class AnomalyCueDetector(BaseDetector):
 
         lab = cv2.cvtColor(denoised, cv2.COLOR_BGR2LAB)
         hsv = cv2.cvtColor(denoised, cv2.COLOR_BGR2HSV)
+        gray = lab[:, :, 0]
 
         # 2. Local Terrain Background Statistics (strictly inside valid optical mask)
-        valid_l = lab[mask > 0, 0]
+        valid_l = gray[mask > 0]
         valid_a = lab[mask > 0, 1]
         valid_b = lab[mask > 0, 2]
 
@@ -90,19 +92,31 @@ class AnomalyCueDetector(BaseDetector):
 
         # Total Euclidean distance in Lab color space
         delta_color = np.sqrt(
-            (lab[:, :, 0].astype(np.float32) - med_l)**2 +
+            (gray.astype(np.float32) - med_l)**2 +
             (lab[:, :, 1].astype(np.float32) - med_a)**2 +
             (lab[:, :, 2].astype(np.float32) - med_b)**2
         )
         delta_color_norm = np.clip(delta_color, 0, 255).astype(np.uint8)
         delta_color_norm[mask == 0] = 0
 
-        # Otsu threshold on valid pixels for general contrast saliency
+        # MAD-robust saliency threshold suppresses flat Gaussian soil noise on empty frames
         blur_delta = cv2.GaussianBlur(delta_color_norm, (5, 5), 0)
         valid_deltas = blur_delta[mask > 0]
+        med_delta = float(np.median(valid_deltas))
+        mad_delta = float(np.median(np.abs(valid_deltas.astype(np.float32) - med_delta)))
+        mad_floor = med_delta + 3.0 * 1.4826 * mad_delta
         thresh_otsu, _ = cv2.threshold(valid_deltas, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        thresh_otsu = max(self.min_contrast_delta, float(thresh_otsu))
-        general_contrast_mask = ((blur_delta >= thresh_otsu) & (mask > 0)).astype(np.uint8) * 255
+        thresh_saliency = max(self.min_contrast_delta, mad_floor, float(thresh_otsu))
+        general_contrast_mask = ((blur_delta >= thresh_saliency) & (mask > 0)).astype(np.uint8) * 255
+
+        # Morphological Top-Hat / Black-Hat relief boosts tiny (<32px) & soil-blending objects
+        k_relief = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k_relief)
+        blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, k_relief)
+        relief_map = cv2.max(tophat, blackhat)
+        relief_valid = relief_map[mask > 0]
+        relief_thresh = max(24.0, float(np.median(relief_valid)) + 3.5 * 1.4826 * float(np.median(np.abs(relief_valid.astype(np.float32) - float(np.median(relief_valid))))))
+        relief_mask = ((relief_map >= relief_thresh) & (mask > 0)).astype(np.uint8) * 255
 
         # ==========================================
         # STREAM B: Camouflaged 3D Relief & Shadows
@@ -110,27 +124,31 @@ class AnomalyCueDetector(BaseDetector):
         # ==========================================
         # CFAR Adaptive Shadow Segmentation: L < med_l - 2.2 * std_l
         shadow_thresh = max(10.0, med_l - 2.2 * std_l)
-        shadow_binary = ((lab[:, :, 0] < shadow_thresh) & (mask > 0)).astype(np.uint8) * 255
-        shadow_binary = cv2.morphologyEx(shadow_binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        shadow_binary = ((gray < shadow_thresh) & (mask > 0)).astype(np.uint8) * 255
+        shadow_binary = cv2.morphologyEx(shadow_binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
 
         # Suppress large central quadcopter drone shadow (> 2200 px in nadir view)
         cnts_sh, _ = cv2.findContours(shadow_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         clean_shadow = np.zeros_like(shadow_binary)
         for c_sh in cnts_sh:
             a_sh = cv2.contourArea(c_sh)
-            if 8 <= a_sh <= 2200:
+            if 6 <= a_sh <= 2200:
                 cv2.drawContours(clean_shadow, [c_sh], -1, 255, -1)
 
-        # Solar Azimuth Dipole Pairing
-        rad_sun = np.radians(self.sun_shadow_angle_deg)
+        # Dynamic Solar Azimuth Dipole Pairing (reads metadata sun_angle_deg when present)
+        sun_angle = float(metadata.custom.get("sun_angle_deg", self.sun_shadow_angle_deg)) if metadata else self.sun_shadow_angle_deg
+        rad_sun = np.radians(sun_angle)
         s_dx = int(np.cos(rad_sun) * 7)
         s_dy = int(-np.sin(rad_sun) * 7)
 
-        # Pairing kernel along reverse sun vector
         k_pair = np.zeros((19, 19), dtype=np.uint8)
         cv2.line(k_pair, (9, 9), (max(0, min(18, 9 - s_dx)), max(0, min(18, 9 - s_dy))), 1, 3)
+        if not (metadata and "sun_angle_deg" in metadata.custom):
+            # Bidirectional pairing when exact solar azimuth is unknown
+            cv2.line(k_pair, (9, 9), (max(0, min(18, 9 + s_dx)), max(0, min(18, 9 + s_dy))), 1, 3)
         camo_elevated_roi = cv2.dilate(clean_shadow, k_pair)
-        camo_relief = cv2.bitwise_and(camo_elevated_roi, (lab[:, :, 0] >= shadow_thresh).astype(np.uint8) * 255) & mask
+        camo_relief = cv2.bitwise_and(camo_elevated_roi, (gray >= shadow_thresh).astype(np.uint8) * 255) & mask
+        camo_relief = cv2.bitwise_or(camo_relief, relief_mask)
 
         # Specific target color masks (cyan, yellow, blue, white)
         # Note: Yellow range starts at Hue 28 (pure yellow is 30) to prevent false-triggering
@@ -160,10 +178,10 @@ class AnomalyCueDetector(BaseDetector):
         combined_binary = cv2.bitwise_or(combined_binary, blue_mask)
         combined_binary = cv2.bitwise_or(combined_binary, small_white_mask)
 
-        # Morphological clean up
-        k_clean = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        # Morphological clean up (2x2 preserves tiny <32px hardware & nails)
+        k_clean = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
         cleaned = cv2.morphologyEx(combined_binary, cv2.MORPH_OPEN, k_clean)
-        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_clean)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
 
         # 4. Find connected components / contours
         contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -197,16 +215,19 @@ class AnomalyCueDetector(BaseDetector):
 
             # Crop statistics
             crop_contrast = float(np.mean(delta_color_norm[y:y+bh, x:x+bw]))
+            crop_bgr = denoised[y:y+bh, x:x+bw]
             crop_hsv = hsv[y:y+bh, x:x+bw]
+            mean_b = float(np.median(crop_bgr[:, :, 0]))
+            mean_r = float(np.median(crop_bgr[:, :, 2]))
             mean_hue = float(np.median(crop_hsv[:, :, 0]))
             mean_sat = float(np.median(crop_hsv[:, :, 1]))
             mean_val = float(np.median(crop_hsv[:, :, 2]))
 
-            # Check shadow connection in solar direction
-            sh_x1 = max(0, min(w - 1, x + s_dx - 4))
-            sh_x2 = max(0, min(w, x + bw + s_dx + 8))
-            sh_y1 = max(0, min(h - 1, y + s_dy - 4))
-            sh_y2 = max(0, min(h, y + bh + s_dy + 8))
+            # Check shadow connection in solar direction (or inverse when sun angle unspecified)
+            sh_x1 = max(0, min(w - 1, x - abs(s_dx) - 6))
+            sh_x2 = max(0, min(w, x + bw + abs(s_dx) + 8))
+            sh_y1 = max(0, min(h - 1, y - abs(s_dy) - 6))
+            sh_y2 = max(0, min(h, y + bh + abs(s_dy) + 8))
 
             has_paired_shadow = False
             if sh_x2 > sh_x1 and sh_y2 > sh_y1:
@@ -222,13 +243,13 @@ class AnomalyCueDetector(BaseDetector):
                     break
 
             # Target Classification & Physical Validation
-            # In analog FPV feeds, saturation is compressed (30-60)
-            is_geometric = (3 <= num_vertices <= 8 and (rectangularity > 0.40 or circularity > 0.45))
-            is_strong_color = crop_contrast > self.min_contrast_delta
+            # Require actual blue dominance (mean_b > mean_r + 8) for cyan_blue_tool to prevent rock-shadow FPs
+            is_geometric = (3 <= num_vertices <= 8 and (rectangularity > 0.45 or circularity > 0.50))
+            is_strong_color = crop_contrast > max(self.min_contrast_delta, 24.0)
             is_cone = (8 <= mean_hue <= 28 and (mean_sat > 35 or mean_val > 140) and (has_paired_shadow or (is_inside_chalk_ring and area >= 80) or bh > bw * 1.05 or is_geometric or mean_sat > 60))
-            is_yellow = (28 <= mean_hue <= 45 and mean_sat > 35 and mean_val > 110)
-            is_blue_cyan = (75 <= mean_hue <= 135 and mean_sat > 20)
-            is_elongated_hardware = (aspect >= 2.2 and (has_paired_shadow or area < 100))
+            is_yellow = (28 <= mean_hue <= 45 and mean_sat > 38 and mean_val > 110)
+            is_blue_cyan = (75 <= mean_hue <= 135 and mean_sat >= 28 and mean_b > mean_r + 8.0)
+            is_elongated_hardware = (aspect >= 2.2 and (has_paired_shadow or crop_contrast > 18.0))
             is_toolkit_box = (rectangularity > 0.55 and (has_paired_shadow or is_geometric) and num_vertices in [4, 5, 6] and area >= 50)
             is_chalk_zone = (mean_sat < 55 and mean_val > 150 and (circularity > 0.35 or aspect < 1.6))
             is_camo_3d = (has_paired_shadow and (rectangularity > 0.40 or aspect > 1.8))

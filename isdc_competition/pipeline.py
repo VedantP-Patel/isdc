@@ -1,4 +1,4 @@
-﻿"""
+"""
 End-to-End Perception and Advisory Pipeline for ISDC 2027.
 Orchestrates:
 1. Frame ingestion with timestamp & metadata tracking.
@@ -9,6 +9,7 @@ Orchestrates:
 6. Evidence recording for 15-minute post-flight jury report.
 """
 
+from collections import deque
 from typing import List, Dict, Any, Optional, Tuple
 import os
 import json
@@ -24,6 +25,7 @@ from isdc_core.perception.runtime.quality import (
     apply_red_soil_clahe,
     get_fisheye_mask
 )
+from isdc_core.perception.runtime.tiler import ImageTiler
 from isdc_competition.pilot_hud import PilotHUD
 from isdc_competition.mission_exporter import export_isdc_presentation_summary
 from isdc_core.perception.identify.identifier import CandidateIdentifier
@@ -38,7 +40,9 @@ class AdvisoryPerceptionPipeline:
         min_blur_score: float = 22.0,
         enable_clahe: bool = True,
         enable_denoise: bool = True,
-        evidence_dir: str = "results/evidence"
+        evidence_dir: str = "results/evidence",
+        max_log_in_memory: int = 300,
+        enable_tiling_above_width: int = 1280,
     ):
         self.detector = detector
         self.min_blur_score = min_blur_score
@@ -49,10 +53,17 @@ class AdvisoryPerceptionPipeline:
         self.evidence_dir = evidence_dir
         os.makedirs(evidence_dir, exist_ok=True)
 
-        self.flight_log: List[Dict[str, Any]] = []
+        self._flight_log_ring: deque = deque(maxlen=max_log_in_memory)
+        self._ndjson_path = os.path.join(self.evidence_dir, "flight_log.ndjson")
+        self.enable_tiling_above_width = enable_tiling_above_width
+        self._tiler = ImageTiler(tile_size=(640, 640), overlap_ratio=0.20)
         self.bookmarks: List[Dict[str, Any]] = []
         self.frame_counter = 0
         self.max_altitude_ft = 0.0
+
+    @property
+    def flight_log(self) -> List[Dict[str, Any]]:
+        return list(self._flight_log_ring)
 
     def process_frame(
         self,
@@ -91,9 +102,17 @@ class AdvisoryPerceptionPipeline:
         # 2. Preprocessing: RF transmission static denoising + CLAHE
         clean_frame = remove_analog_transmission_noise(raw_frame) if self.enable_denoise else raw_frame
         proc_frame = apply_red_soil_clahe(clean_frame) if self.enable_clahe else clean_frame
+        metadata.custom["already_denoised"] = bool(self.enable_denoise)
 
-        # 3. Search Stage Detection
-        candidates = self.detector.detect(proc_frame, metadata)
+        # 3. Search Stage Detection (tiled for high-res frames >= 1280px, single-pass for <=720p)
+        if proc_frame.shape[1] >= self.enable_tiling_above_width:
+            tile_results = []
+            for tile_img, offset_box in self._tiler.split(proc_frame):
+                tile_cands = self.detector.detect(tile_img, metadata)
+                tile_results.append((tile_cands, offset_box))
+            candidates = self._tiler.merge(tile_results, iou_threshold=0.40)
+        else:
+            candidates = self.detector.detect(proc_frame, metadata)
 
         # 4. Stage 2 Identify & Confirm (Geometry, Open-Vocab & GPS Estimation)
         candidates = self.identifier.identify_and_confirm(candidates, raw_frame, metadata)
@@ -139,7 +158,9 @@ class AdvisoryPerceptionPipeline:
                 } for c in candidates
             ]
         }
-        self.flight_log.append(log_entry)
+        self._flight_log_ring.append(log_entry)
+        with open(self._ndjson_path, "a", encoding="utf-8") as ndf:
+            ndf.write(json.dumps(log_entry) + "\n")
 
         return rendered_hud, candidates, diagnostics
 
@@ -152,8 +173,9 @@ class AdvisoryPerceptionPipeline:
         show_drop_reticle: bool = False,
     ) -> Tuple[np.ndarray, List[Candidate], Dict[str, Any]]:
         """Process Nadir detection frame and composite optional Forward FPV stream onto HUD."""
-        if primary_frame is None or primary_frame.size == 0:
-            hud = self.hud.render_dual(None, secondary_frame, [], primary_meta, layout=hud_layout)
+        if primary_frame is None or primary_frame.size == 0 or primary_meta.source_type == "no_camera_fallback":
+            fallback = primary_frame if (primary_frame is not None and primary_frame.size > 0) else None
+            hud = self.hud.render_dual(fallback, secondary_frame, [], primary_meta, layout=hud_layout, show_drop_reticle=show_drop_reticle)
             return hud, [], {
                 "frame_id": primary_meta.frame_id,
                 "agl_altitude_ft": primary_meta.agl_altitude_ft,
@@ -222,6 +244,7 @@ class AdvisoryPerceptionPipeline:
         self,
         output_dir: Optional[str] = None,
         mission_name: str = "ISDC_2027_Mission",
+        rescan_results: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, str]:
         """Generate 15-min presentation JSON + Markdown pack with Mars comparison."""
         target_dir = output_dir or self.evidence_dir
@@ -232,4 +255,5 @@ class AdvisoryPerceptionPipeline:
             max_altitude_ft=self.max_altitude_ft,
             output_dir=target_dir,
             mission_name=mission_name,
+            rescan_results=rescan_results,
         )

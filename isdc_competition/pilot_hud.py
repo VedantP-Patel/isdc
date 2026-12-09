@@ -1,4 +1,4 @@
-﻿"""
+"""
 Pilot Advisory HUD (Heads-Up Display) Overlay for ISDC 2027.
 Renders non-intrusive advisory detection boxes, candidate thumbnails,
 dual-camera PiP/split view, Pixhawk battery/GPS, ESP atmospheric/kill-switch
@@ -230,15 +230,18 @@ class PilotHUD:
             start_y = 10
 
             for idx, cand in enumerate(valid_candidates):
-                cx1, cy1, cx2, cy2 = [int(v) for v in cand.box_xyxy]
-                crop = frame[max(0, cy1):min(h, cy2), max(0, cx1):min(w, cx2)]
-                
                 chip_y = start_y + idx * (chip_size + 10)
                 if chip_y + chip_size > h - 40:
                     break
 
-                if crop.size > 0:
-                    thumb = cv2.resize(crop, (chip_size, chip_size))
+                if cand.crop_thumbnail is not None and cand.crop_thumbnail.size > 0:
+                    thumb = cand.crop_thumbnail if cand.crop_thumbnail.shape[:2] == (chip_size, chip_size) else cv2.resize(cand.crop_thumbnail, (chip_size, chip_size))
+                else:
+                    cx1, cy1, cx2, cy2 = [int(v) for v in cand.box_xyxy]
+                    crop = frame[max(0, cy1):min(h, cy2), max(0, cx1):min(w, cx2)]
+                    thumb = cv2.resize(crop, (chip_size, chip_size)) if crop.size > 0 else None
+
+                if thumb is not None:
                     canvas[chip_y:chip_y + chip_size, panel_x:panel_x + chip_size] = thumb
                     cv2.rectangle(canvas, (panel_x, chip_y), (panel_x + chip_size, chip_y + chip_size), (0, 255, 200), 1)
                     cv2.putText(canvas, f"#{idx+1}", (panel_x + 3, chip_y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 200), 1, cv2.LINE_AA)

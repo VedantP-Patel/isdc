@@ -2,9 +2,9 @@
 
 **Last Run:** 09 December 2026  
 **Environment:** Windows AMD64 | Python 3.11.15 | OpenCV 5.1.0 | ONNX Runtime 1.32.0 | PyTest 9.2.0 | PyMAVLink 2.4.50 | PySerial 3.5  
-**Total Test Suites:** 15  
-**Total Tests:** 39  
-**Passing:** 39 (100%) | **Failing:** 0  
+**Total Test Suites:** 16  
+**Total Tests:** 44  
+**Passing:** 44 (100%) | **Failing:** 0  
 
 ---
 
@@ -16,6 +16,7 @@
 | [test_hardware_telemetry.py](../tests/test_hardware_telemetry.py) | Pixhawk, Battery & ESP | Read-only ArduCopter MAVLink parsing (`DISTANCE_SENSOR` AGL priority), `4S`/`6S` auto-cell thresholds, ESP JSON & staleness. | `PASS` |
 | [test_dual_camera_pipeline.py](../tests/test_dual_camera_pipeline.py) | Dual Cam & Mars Export | Nadir + FPV PiP/Split HUD, dynamic FOV/`yaw_deg` WGS 84 GPS math, bookmarks & 15-min NASA Mars export. | `PASS` |
 | [test_isdc_autonomous.py](../tests/test_isdc_autonomous.py) | Isolated Autonomy | Opt-in actuation block, `<= 22 ft` altitude clamp, RC mode-override yield, `6S` RTL, Science/Tech dry-run state machines. | `PASS` |
+| [test_upgrades_and_exports.py](../tests/test_upgrades_and_exports.py) | Competition Upgrades | Solar dust diffing, 50m radar map PNG, bounded NDJSON log + tiled rescan, air density/dew point physics, MJPEG/JSON HUD streamer. | `PASS` |
 | [test_pilot_hud.py](../tests/test_pilot_hud.py) | Pilot Advisory HUD | HUD rendering stability, candidate chips, Amber (`>= 22 ft`) / Red (`>= 25 ft`) alerts. | `PASS` |
 | [test_pipeline.py](../tests/test_pipeline.py) | End-to-End Pipeline | Ingestion, blur rejection, search, HUD overlay, and JSON report export. | `PASS` |
 | [test_identifier.py](../tests/test_identifier.py) | Stage 2 Identify | Cone/table/battery verification, GPS offset estimation, pilot confirmation workflow. | `PASS` |
@@ -30,12 +31,22 @@
 
 ---
 
-## 2. Commands to Reproduce
+## 2. Simulation & Benchmark Measurements (09 December 2026)
+
+| Suite | Key Measured Output |
+| :--- | :--- |
+| `scripts/run_full_simulation.py` | 400-frame steady-state RAM growth: **`0.691 MB`** (300-entry ring buffer + NDJSON disk stream); p50/p95 latency: **`34.68 ms` / `37.42 ms`**; Science 3-zone + tiled rescan (`PASS`); Tech solar diff PNG + 50m map PNG (`PASS`); Autonomous Science & Tech dry-runs (`COMPLETE`); RC override yield (`True`); `6S` RTL (`True`). |
+| `scripts/benchmark_baselines.py` | Improved `< 32 px` small-target recall (`0.0% -> 33.33%`), unseen zero-shot recall (`28.57% -> 71.43%`), and soil-blending recall (`0.0% -> 5.26%`); standalone Stage 1 precision remains `6.74%` (`16.6` FP/image) pending fine-tuned neural Stage 1 ONNX weights. |
+| `scripts/benchmark_proxy_flight.py` | `13/13` frames processed with `0` false blur drops, `0` vignette border alarms, `41.07 ms` avg latency (`60.85 ms` p95). |
+
+---
+
+## 3. Commands to Reproduce
 
 ```powershell
 python scripts/preflight.py --check-hardware
 python -m pytest tests -v
-python scripts/run_isdc_competition.py --mock-telemetry --headless --duration 1.2
-python scripts/run_isdc_autonomous.py --mission science --confirm-not-isdc-competition --dry-run
-python scripts/run_isdc_autonomous.py --mission tech --confirm-not-isdc-competition --dry-run
+python scripts/run_full_simulation.py
+python scripts/benchmark_baselines.py
+python scripts/benchmark_proxy_flight.py
 ```

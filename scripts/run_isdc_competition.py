@@ -27,6 +27,9 @@ from isdc_core.hardware import (
 )
 from isdc_core.perception.baselines.anomaly import AnomalyCueDetector
 from isdc_core.perception.runtime.interfaces import FrameMetadata
+from isdc_core.perception.runtime.tiler import ImageTiler
+from isdc_competition.hud_streamer import LocalHUDStreamer
+from isdc_competition.mission_exporter import run_post_flight_highres_rescan
 from isdc_competition.pipeline import AdvisoryPerceptionPipeline
 
 
@@ -44,6 +47,10 @@ def main() -> None:
     parser.add_argument("--mock-telemetry", action="store_true", help="Use offline mock telemetry for bench testing")
     parser.add_argument("--headless", action="store_true", help="Run without OpenCV GUI window (for RPi onboard)")
     parser.add_argument("--layout", default=None, choices=["pip", "split", "nadir_only", "fpv_only"])
+    parser.add_argument("--mission-profile", default="science", choices=["science", "tech"])
+    parser.add_argument("--stream-hud", action="store_true", help="Broadcast off-grid MJPEG + /telemetry.json over LAN")
+    parser.add_argument("--stream-port", type=int, default=None)
+    parser.add_argument("--post-flight-rescan", action="store_true", help="Run tiled high-res re-scan on saved bookmarks at exit")
     parser.add_argument("--duration", type=float, default=0.0, help="Optional auto-stop seconds (0 = run until quit)")
     parser.add_argument("--output-dir", default="results/isdc_competition_run")
     args = parser.parse_args()
@@ -51,8 +58,10 @@ def main() -> None:
     hw_cfg = load_yaml(args.hw_config)
     comp_cfg = load_yaml(args.comp_config)
     hud_cfg = comp_cfg.get("hud", {})
+    stream_cfg = comp_cfg.get("hud_stream", {})
+    prof_cfg = comp_cfg.get("mission_profiles", {}).get(args.mission_profile, {})
     layout = args.layout or hud_cfg.get("layout", "pip")
-    show_reticle = bool(hud_cfg.get("show_drop_reticle", True))
+    show_reticle = bool(prof_cfg.get("default_reticle", hud_cfg.get("show_drop_reticle", True)))
 
     os.makedirs(args.output_dir, exist_ok=True)
     cam_mgr = DualCameraCapture.from_hardware_dict(hw_cfg)
@@ -93,6 +102,17 @@ def main() -> None:
     telem_mgr.start()
     if esp_cfg.get("enabled", True):
         esp_mgr.start()
+
+    streamer = None
+    if args.stream_hud or stream_cfg.get("enabled", False):
+        port = args.stream_port or int(stream_cfg.get("port", 8080))
+        streamer = LocalHUDStreamer(
+            host=stream_cfg.get("host", "0.0.0.0"),
+            port=port,
+            jpeg_quality=int(stream_cfg.get("jpeg_quality", 75)),
+        )
+        bound_port = streamer.start()
+        print(f"[*] Off-grid HUD streamer active at http://localhost:{bound_port}/")
 
     if not args.headless:
         cv2.namedWindow("ISDC 2027 - Pilot Advisory HUD", cv2.WINDOW_AUTOSIZE)
@@ -145,6 +165,15 @@ def main() -> None:
                 show_drop_reticle=show_reticle,
             )
 
+            if streamer is not None:
+                streamer.update(hud_frame, {
+                    "frame_id": frame_id,
+                    "agl_altitude_ft": telem.agl_altitude_ft,
+                    "battery_voltage_v": telem.battery_voltage_v,
+                    "candidates_count": len(candidates),
+                    "esp_sensors": meta.esp_sensors,
+                })
+
             if not args.headless:
                 cv2.imshow("ISDC 2027 - Pilot Advisory HUD", hud_frame)
                 key = cv2.waitKey(1) & 0xFF
@@ -173,14 +202,23 @@ def main() -> None:
                 time.sleep(0.05)
 
     finally:
+        if streamer is not None:
+            streamer.stop()
         cam_mgr.stop()
         telem_mgr.stop()
         esp_mgr.stop()
         if not args.headless:
             cv2.destroyAllWindows()
+        rescan = None
+        if args.post_flight_rescan and pipeline.bookmarks:
+            rescan = run_post_flight_highres_rescan(pipeline.bookmarks, detector, ImageTiler())
         pipeline.export_post_flight_report(os.path.join(args.output_dir, "post_flight_evidence.json"))
-        paths = pipeline.export_isdc_presentation_summary(args.output_dir)
+        paths = pipeline.export_isdc_presentation_summary(
+            args.output_dir, mission_name=f"ISDC_2027_{args.mission_profile}"
+        )
         print(f"[OK] 15-min presentation pack saved: {paths['md_path']}")
+        if rescan:
+            print(f"[OK] Post-flight tiled rescan processed {len(rescan)} bookmark(s).")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,21 @@ hud:
   show_battery_telemetry: true
   show_kill_switch_status: true
 
+hud_stream:
+  enabled: false # Set true or pass --stream-hud to broadcast MJPEG + /telemetry.json to base station
+  host: "0.0.0.0"
+  port: 8080
+  jpeg_quality: 75
+
+mission_profiles:
+  science:
+    default_reticle: true
+    checklist: ["zone_1_10_or_15_or_20ft", "zone_2", "zone_3", "aa_battery_30cm_drop"]
+  technology:
+    default_reticle: false
+    recommended_order: "before_photo_then_50m_survey_then_clean_then_after_photo" # Sec 3.3.1 clean-lens edge
+    checklist: ["solar_before_clean", "vicinity_50m_survey", "solar_clean_pass", "solar_after_clean"]
+
 missions:
   science:
     max_duration_min: 10.0

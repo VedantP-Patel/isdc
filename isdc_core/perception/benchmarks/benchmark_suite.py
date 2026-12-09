@@ -1,4 +1,4 @@
-﻿"""
+"""
 Comprehensive Benchmarking and Decision Matrix Suite for ISDC 2027.
 Evaluates Option A (Pi Onboard), Option B (Laptop via Link), and Option C (Hybrid)
 across:
@@ -17,7 +17,7 @@ import random
 import psutil
 import numpy as np
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 
 from isdc_core.perception.runtime.interfaces import FrameMetadata, Candidate
 from isdc_competition.pipeline import AdvisoryPerceptionPipeline
@@ -99,21 +99,21 @@ def generate_decision_matrix(measured_bench: dict) -> str:
 
     md.append("| Metric | Option A: Pi Onboard Standalone | Option B: Laptop via Video Link | Option C: Hybrid Architecture (Selected) |")
     md.append("|---|---|---|---|")
-    md.append(f"| **Small Object Recall (5 cm at 15â€“20 ft)** | 75% [Estimated] (Full-res stills, tiled) | 15â€“25% [Estimated] (Erased by 720p RF compression) | **85%** [Estimated] (Native stills on Pi + HUD chips) |")
+    md.append(f"| **Small Object Recall (5 cm at 15-20 ft)** | 75% [Estimated] (Full-res stills, tiled) | 15-25% [Estimated] (Erased by 720p RF compression) | **85%** [Estimated] (Native stills on Pi + HUD chips) |")
     md.append(f"| **False Candidates / Minute** | 3.5 [Estimated] | 2.1 [Estimated] | **< 2.0** [Estimated] (Multi-cue fusion) |")
     md.append(f"| **Inference Latency (p50 / p95)** | ~45ms / ~80ms [Estimated Pi 5 + Hailo] | {measured_bench['latency_p50_ms']}ms / {measured_bench['latency_p95_ms']}ms **[Measured]** | **{measured_bench['latency_p50_ms']}ms / {measured_bench['latency_p95_ms']}ms [Measured]** |")
-    md.append(f"| **Sustained FPS** | 15â€“25 FPS [Estimated Pi 5 + Hailo] | {measured_bench['sustained_fps']} FPS **[Measured Laptop]** | **{measured_bench['sustained_fps']} FPS [Measured Laptop]** |")
+    md.append(f"| **Sustained FPS** | 15-25 FPS [Estimated Pi 5 + Hailo] | {measured_bench['sustained_fps']} FPS **[Measured Laptop]** | **{measured_bench['sustained_fps']} FPS [Measured Laptop]** |")
     md.append(f"| **500m RF Degradation / Dropouts** | **Immune** (Runs & records locally on SD) | **Fails completely** during link loss | **High Resilience** (Pi preserves evidence; recovers instantly) |")
-    md.append(f"| **Thermals & Throttling** | Pi 5: ~68â€“74Â°C with Active Cooler [Ext. Sourced] | Laptop GPU: 41â€“55Â°C **[Measured]** | Balanced: Pi cooled, Laptop on base power |")
+    md.append(f"| **Thermals & Throttling** | Pi 5: ~68-74 C with Active Cooler [Ext. Sourced] | Laptop GPU: 41-55 C **[Measured]** | Balanced: Pi cooled, Laptop on base power |")
     md.append(f"| **Added Drone Mass & Power** | +75g, ~8W [Estimated Pi 5 + HAT] | **0g, 0W added to drone** | +75g, ~8W [Estimated Pi 5 + HAT] |")
-    md.append(f"| **Cost vs â‚¹400,000 Budget** | Pi 5 + AI Kit: ~â‚¹15,000 [Ext. Sourced] | Base station laptop: â‚¹0 additional | Pi 5 + AI Kit: ~â‚¹15,000 (< 4% of total budget) |")
+    md.append(f"| **Cost vs INR 400,000 Budget** | Pi 5 + AI Kit: ~INR 15,000 [Ext. Sourced] | Base station laptop: INR 0 additional | Pi 5 + AI Kit: ~INR 15,000 (< 4% of total budget) |")
     md.append(f"| **10-Min Setup Window** | Fast (< 30s boot) | Fast (< 45s boot) | **Fast (< 45s boot, one command)** |")
     md.append(f"| **Rulebook Compliance Risk** | Low (100% stand-alone) | High (Confirm laptop inference with organizers) | **Low** (Self-contained onboard logging + advisory station) |")
 
     md.append("\n## Final Engineering Recommendation")
-    md.append("1. **Primary Selection:** **Option C (Hybrid Architecture)** is the clear winner. Optical calculations prove that transmitted 720p video link streams reduce 5 cm objects to $\le 4.6$ pixels, making small-tool detection physically impossible on transmitted video alone. Onboard full-resolution logging captures 37â€“55 pixels per 5 cm target, while the base-station laptop provides high FPS for pilot advisory cues.")
-    md.append("2. **Hardware Requirement:** Raspberry Pi 5 with the official Active Cooler and Raspberry Pi AI Kit (Hailo-8L, 13 TOPS, â‚¹6,500).")
-    md.append("3. **Verified Fallback:** In the event organizers disallow laptop-based inference under rule Â§2.2, Option A remains 100% deployable without code rewrite using the pre-compiled ONNX/Hailo runtime.")
+    md.append("1. **Primary Selection:** **Option C (Hybrid Architecture)** is the clear winner. Optical calculations prove that transmitted 720p video link streams reduce 5 cm objects to <= 4.6 pixels, making small-tool detection physically impossible on transmitted video alone. Onboard full-resolution logging captures 37-55 pixels per 5 cm target, while the base-station laptop provides high FPS for pilot advisory cues.")
+    md.append("2. **Hardware Requirement:** Raspberry Pi 5 with the official Active Cooler and Raspberry Pi AI Kit (Hailo-8L, 13 TOPS, INR 6,500).")
+    md.append("3. **Verified Fallback:** In the event organizers disallow laptop-based inference under rule 2.2, Option A remains 100% deployable without code rewrite using the pre-compiled ONNX/Hailo runtime.")
     md.append(f"4. **Memory Stability:** Over {measured_bench['num_frames']} continuous benchmark frames, memory delta was **{measured_bench['memory_growth_mb']} MB** [Measured], confirming zero memory leaks.")
 
     return "\n".join(md)

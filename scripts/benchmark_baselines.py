@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Baseline Benchmark Suite for ISDC 2027 Perception Subsystem.
 Evaluates baseline detectors (AnomalyCueDetector, Fusion) against synthetic/proxy Mars datasets,
@@ -75,7 +75,7 @@ def benchmark_anomaly_detector(dataset_dir: str = "data/synthetic") -> dict:
     print(f"Found {len(img_files)} dataset samples in {dataset_dir} for evaluation.")
 
     evaluator = DetectionEvaluator(iou_threshold=0.35)
-    detector = AnomalyCueDetector(min_area=48, min_contrast_delta=20.0)
+    detector = AnomalyCueDetector(min_area=12, min_contrast_delta=20.0)
 
     for idx, img_path in enumerate(img_files):
         base_name = os.path.splitext(os.path.basename(img_path))[0]
@@ -97,10 +97,15 @@ def benchmark_anomaly_detector(dataset_dir: str = "data/synthetic") -> dict:
 
         gt_boxes = parse_yolo_label(lbl_path, w, h, meta_data)
 
+        custom = {}
+        if "sun_angle_deg" in meta_data:
+            custom["sun_angle_deg"] = meta_data["sun_angle_deg"]
+
         meta = FrameMetadata(
             frame_id=idx + 1,
             timestamp_utc="2026-10-25T12:00:00Z",
-            agl_altitude_ft=alt
+            agl_altitude_ft=alt,
+            custom=custom,
         )
 
         candidates = detector.detect(img, meta)
