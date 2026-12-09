@@ -1,0 +1,656 @@
+<?xml version="1.0" ?>
+<sdf version="1.9">
+  <model name="flight_arena">
+    <static>true</static>
+    <pose>0 0 0 0 0 0</pose>
+
+    <!--  ==========================================  -->
+    <!--  1. BOUNDARY SAFETY ENCLOSURE & CORNER PYLONS  -->
+    <!--  ==========================================  -->
+    <link name="boundary_link">
+      <!--  Ground Border Kerb / Baseboard (30m x 30m)  -->
+      <visual name="border_north">
+        <pose>0 15 0.15 0 0 0</pose>
+        <geometry><box><size>30.4 0.3 0.3</size></box></geometry>
+        <material>
+          <ambient>0.8 0.6 0.0 1</ambient>
+          <diffuse>0.9 0.7 0.0 1</diffuse>
+        </material>
+      </visual>
+      <collision name="border_north_col">
+        <pose>0 15 0.15 0 0 0</pose>
+        <geometry><box><size>30.4 0.3 0.3</size></box></geometry>
+      </collision>
+
+      <visual name="border_south">
+        <pose>0 -15 0.15 0 0 0</pose>
+        <geometry><box><size>30.4 0.3 0.3</size></box></geometry>
+        <material>
+          <ambient>0.8 0.6 0.0 1</ambient>
+          <diffuse>0.9 0.7 0.0 1</diffuse>
+        </material>
+      </visual>
+      <collision name="border_south_col">
+        <pose>0 -15 0.15 0 0 0</pose>
+        <geometry><box><size>30.4 0.3 0.3</size></box></geometry>
+      </collision>
+
+      <visual name="border_east">
+        <pose>15 0 0.15 0 0 0</pose>
+        <geometry><box><size>0.3 30.0 0.3</size></box></geometry>
+        <material>
+          <ambient>0.8 0.6 0.0 1</ambient>
+          <diffuse>0.9 0.7 0.0 1</diffuse>
+        </material>
+      </visual>
+      <collision name="border_east_col">
+        <pose>15 0 0.15 0 0 0</pose>
+        <geometry><box><size>0.3 30.0 0.3</size></box></geometry>
+      </collision>
+
+      <visual name="border_west">
+        <pose>-15 0 0.15 0 0 0</pose>
+        <geometry><box><size>0.3 30.0 0.3</size></box></geometry>
+        <material>
+          <ambient>0.8 0.6 0.0 1</ambient>
+          <diffuse>0.9 0.7 0.0 1</diffuse>
+        </material>
+      </visual>
+      <collision name="border_west_col">
+        <pose>-15 0 0.15 0 0 0</pose>
+        <geometry><box><size>0.3 30.0 0.3</size></box></geometry>
+      </collision>
+
+      <!--  Corner Safety Truss Towers (8m tall)  -->
+      <visual name="tower_ne">
+        <pose>15 15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+        <material>
+          <ambient>0.2 0.25 0.3 1</ambient>
+          <diffuse>0.3 0.35 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="tower_ne_col">
+        <pose>15 15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+      </collision>
+
+      <visual name="tower_nw">
+        <pose>-15 15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+        <material>
+          <ambient>0.2 0.25 0.3 1</ambient>
+          <diffuse>0.3 0.35 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="tower_nw_col">
+        <pose>-15 15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+      </collision>
+
+      <visual name="tower_se">
+        <pose>15 -15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+        <material>
+          <ambient>0.2 0.25 0.3 1</ambient>
+          <diffuse>0.3 0.35 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="tower_se_col">
+        <pose>15 -15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+      </collision>
+
+      <visual name="tower_sw">
+        <pose>-15 -15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+        <material>
+          <ambient>0.2 0.25 0.3 1</ambient>
+          <diffuse>0.3 0.35 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="tower_sw_col">
+        <pose>-15 -15 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.25</radius><length>8.0</length></cylinder></geometry>
+      </collision>
+
+      <!--  Perimeter Safety Netting Walls (Semi-transparent mesh, 8m tall)  -->
+      <visual name="net_north">
+        <pose>0 15 4.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.05 8.0</size></box></geometry>
+        <material>
+          <ambient>0.1 0.2 0.3 0.35</ambient>
+          <diffuse>0.15 0.25 0.35 0.35</diffuse>
+        </material>
+      </visual>
+      <collision name="net_north_col">
+        <pose>0 15 4.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.1 8.0</size></box></geometry>
+      </collision>
+
+      <visual name="net_south">
+        <pose>0 -15 4.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.05 8.0</size></box></geometry>
+        <material>
+          <ambient>0.1 0.2 0.3 0.35</ambient>
+          <diffuse>0.15 0.25 0.35 0.35</diffuse>
+        </material>
+      </visual>
+      <collision name="net_south_col">
+        <pose>0 -15 4.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.1 8.0</size></box></geometry>
+      </collision>
+
+      <visual name="net_east">
+        <pose>15 0 4.0 0 0 0</pose>
+        <geometry><box><size>0.05 30.0 8.0</size></box></geometry>
+        <material>
+          <ambient>0.1 0.2 0.3 0.35</ambient>
+          <diffuse>0.15 0.25 0.35 0.35</diffuse>
+        </material>
+      </visual>
+      <collision name="net_east_col">
+        <pose>15 0 4.0 0 0 0</pose>
+        <geometry><box><size>0.1 30.0 8.0</size></box></geometry>
+      </collision>
+
+      <visual name="net_west">
+        <pose>-15 0 4.0 0 0 0</pose>
+        <geometry><box><size>0.05 30.0 8.0</size></box></geometry>
+        <material>
+          <ambient>0.1 0.2 0.3 0.35</ambient>
+          <diffuse>0.15 0.25 0.35 0.35</diffuse>
+        </material>
+      </visual>
+      <collision name="net_west_col">
+        <pose>-15 0 4.0 0 0 0</pose>
+        <geometry><box><size>0.1 30.0 8.0</size></box></geometry>
+      </collision>
+
+      <!--  Safety Top Rail Frame  -->
+      <visual name="top_rail_north">
+        <pose>0 15 8.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.15 0.15</size></box></geometry>
+        <material><diffuse>0.9 0.7 0.0 1</diffuse></material>
+      </visual>
+      <visual name="top_rail_south">
+        <pose>0 -15 8.0 0 0 0</pose>
+        <geometry><box><size>30.0 0.15 0.15</size></box></geometry>
+        <material><diffuse>0.9 0.7 0.0 1</diffuse></material>
+      </visual>
+      <visual name="top_rail_east">
+        <pose>15 0 8.0 0 0 0</pose>
+        <geometry><box><size>0.15 30.0 0.15</size></box></geometry>
+        <material><diffuse>0.9 0.7 0.0 1</diffuse></material>
+      </visual>
+      <visual name="top_rail_west">
+        <pose>-15 0 8.0 0 0 0</pose>
+        <geometry><box><size>0.15 30.0 0.15</size></box></geometry>
+        <material><diffuse>0.9 0.7 0.0 1</diffuse></material>
+      </visual>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  2. LAUNCH HELIPAD (PAD A AT ORIGIN [0, 0])   -->
+    <!--  ==========================================  -->
+    <link name="helipad_a_link">
+      <!--  Main circular pad surface  -->
+      <visual name="pad_a_base">
+        <pose>0 0 0.005 0 0 0</pose>
+        <geometry><cylinder><radius>2.0</radius><length>0.01</length></cylinder></geometry>
+        <material>
+          <ambient>0.18 0.18 0.20 1</ambient>
+          <diffuse>0.22 0.22 0.25 1</diffuse>
+          <specular>0.4 0.4 0.4 1</specular>
+        </material>
+      </visual>
+      <collision name="pad_a_col">
+        <pose>0 0 0.005 0 0 0</pose>
+        <geometry><cylinder><radius>2.0</radius><length>0.01</length></cylinder></geometry>
+        <surface>
+          <friction>
+            <ode><mu>1.2</mu><mu2>1.2</mu2></ode>
+          </friction>
+        </surface>
+      </collision>
+
+      <!--  Outer Yellow Ring  -->
+      <visual name="pad_a_yellow_ring">
+        <pose>0 0 0.011 0 0 0</pose>
+        <geometry><cylinder><radius>1.85</radius><length>0.003</length></cylinder></geometry>
+        <material>
+          <ambient>0.9 0.75 0.0 1</ambient>
+          <diffuse>1.0 0.85 0.0 1</diffuse>
+        </material>
+      </visual>
+      <!--  Inner Dark Infill for ring effect  -->
+      <visual name="pad_a_inner_dark">
+        <pose>0 0 0.013 0 0 0</pose>
+        <geometry><cylinder><radius>1.65</radius><length>0.003</length></cylinder></geometry>
+        <material>
+          <ambient>0.18 0.18 0.20 1</ambient>
+          <diffuse>0.22 0.22 0.25 1</diffuse>
+        </material>
+      </visual>
+
+      <!--  Helipad 'H' Symbol (Crisp Bright White)  -->
+      <visual name="pad_a_h_left">
+        <pose>-0.45 0 0.016 0 0 0</pose>
+        <geometry><box><size>0.20 1.25 0.004</size></box></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <visual name="pad_a_h_right">
+        <pose>0.45 0 0.016 0 0 0</pose>
+        <geometry><box><size>0.20 1.25 0.004</size></box></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <visual name="pad_a_h_cross">
+        <pose>0 0 0.016 0 0 0</pose>
+        <geometry><box><size>0.70 0.20 0.004</size></box></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  3. SECONDARY LANDING PAD (PAD B AT [-10, -10])  -->
+    <!--  ==========================================  -->
+    <link name="helipad_b_link">
+      <visual name="pad_b_base">
+        <pose>-10 -10 0.01 0 0 0</pose>
+        <geometry><box><size>3.2 3.2 0.02</size></box></geometry>
+        <material>
+          <ambient>0.15 0.15 0.18 1</ambient>
+          <diffuse>0.2 0.2 0.24 1</diffuse>
+        </material>
+      </visual>
+      <collision name="pad_b_col">
+        <pose>-10 -10 0.01 0 0 0</pose>
+        <geometry><box><size>3.2 3.2 0.02</size></box></geometry>
+      </collision>
+
+      <!--  Pad B Hazard Corner Strips  -->
+      <visual name="pad_b_ring">
+        <pose>-10 -10 0.022 0 0 0</pose>
+        <geometry><cylinder><radius>1.3</radius><length>0.004</length></cylinder></geometry>
+        <material><diffuse>0.1 0.75 0.9 1</diffuse></material>
+      </visual>
+      <visual name="pad_b_inner">
+        <pose>-10 -10 0.025 0 0 0</pose>
+        <geometry><cylinder><radius>1.1</radius><length>0.004</length></cylinder></geometry>
+        <material><diffuse>0.2 0.2 0.24 1</diffuse></material>
+      </visual>
+      <!--  Crosshairs  -->
+      <visual name="pad_b_cross_h">
+        <pose>-10 -10 0.028 0 0 0</pose>
+        <geometry><box><size>1.6 0.15 0.003</size></box></geometry>
+        <material><diffuse>0.1 0.75 0.9 1</diffuse></material>
+      </visual>
+      <visual name="pad_b_cross_v">
+        <pose>-10 -10 0.028 0 0 0</pose>
+        <geometry><box><size>0.15 1.6 0.003</size></box></geometry>
+        <material><diffuse>0.1 0.75 0.9 1</diffuse></material>
+      </visual>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  4. PAYLOAD DROP TARGET ZONE AT [8, -8]      -->
+    <!--  (For Mission 1 Battery / Sensor Payload)    -->
+    <!--  ==========================================  -->
+    <link name="payload_target_link">
+      <!--  25 pt Outer Ring (White, diameter 4.0m)  -->
+      <visual name="target_ring_25">
+        <pose>8 -8 0.005 0 0 0</pose>
+        <geometry><cylinder><radius>2.0</radius><length>0.006</length></cylinder></geometry>
+        <material><diffuse>0.9 0.9 0.9 1</diffuse></material>
+      </visual>
+      <collision name="target_col">
+        <pose>8 -8 0.005 0 0 0</pose>
+        <geometry><cylinder><radius>2.0</radius><length>0.006</length></cylinder></geometry>
+      </collision>
+
+      <!--  50 pt Middle Ring (Blue, diameter 2.6m)  -->
+      <visual name="target_ring_50">
+        <pose>8 -8 0.010 0 0 0</pose>
+        <geometry><cylinder><radius>1.3</radius><length>0.006</length></cylinder></geometry>
+        <material><diffuse>0.1 0.35 0.9 1</diffuse></material>
+      </visual>
+
+      <!--  100 pt Inner Bullseye (Red, diameter 1.2m)  -->
+      <visual name="target_ring_100">
+        <pose>8 -8 0.015 0 0 0</pose>
+        <geometry><cylinder><radius>0.6</radius><length>0.006</length></cylinder></geometry>
+        <material><diffuse>0.9 0.15 0.15 1</diffuse></material>
+      </visual>
+
+      <!--  Bullseye Center Pin (Yellow, diameter 0.3m)  -->
+      <visual name="target_center_pin">
+        <pose>8 -8 0.020 0 0 0</pose>
+        <geometry><cylinder><radius>0.15</radius><length>0.006</length></cylinder></geometry>
+        <material><diffuse>1.0 0.85 0.0 1</diffuse></material>
+      </visual>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  5. WAYPOINT & RACING GATES                  -->
+    <!--  ==========================================  -->
+    <link name="racing_gates_link">
+      <!--  ==  -->
+      <!--  GATE 1: Entry Gate (Vivid Safety Orange)  -->
+      <!--  Position: (5, 0), Height clearance: 2.2m  -->
+      <!--  ==  -->
+      <visual name="gate1_post_left">
+        <pose>5 -1.2 1.25 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.5</length></cylinder></geometry>
+        <material><diffuse>1.0 0.35 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate1_post_left_col">
+        <pose>5 -1.2 1.25 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.5</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate1_post_right">
+        <pose>5 1.2 1.25 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.5</length></cylinder></geometry>
+        <material><diffuse>1.0 0.35 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate1_post_right_col">
+        <pose>5 1.2 1.25 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.5</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate1_top_bar">
+        <pose>5 0 2.5 0 0 0</pose>
+        <geometry><box><size>0.16 2.56 0.16</size></box></geometry>
+        <material><diffuse>1.0 0.35 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate1_top_bar_col">
+        <pose>5 0 2.5 0 0 0</pose>
+        <geometry><box><size>0.16 2.56 0.16</size></box></geometry>
+      </collision>
+
+      <!--  ==  -->
+      <!--  GATE 2: Climb Gate (Neon Cyan / Blue)    -->
+      <!--  Position: (9, 6), Altitude: 3.5m          -->
+      <!--  ==  -->
+      <visual name="gate2_post_left">
+        <pose>9.8 5.2 2.25 0 0 0.65</pose>
+        <geometry><cylinder><radius>0.08</radius><length>4.5</length></cylinder></geometry>
+        <material><diffuse>0.0 0.75 1.0 1</diffuse></material>
+      </visual>
+      <collision name="gate2_post_left_col">
+        <pose>9.8 5.2 2.25 0 0 0.65</pose>
+        <geometry><cylinder><radius>0.08</radius><length>4.5</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate2_post_right">
+        <pose>8.2 6.8 2.25 0 0 0.65</pose>
+        <geometry><cylinder><radius>0.08</radius><length>4.5</length></cylinder></geometry>
+        <material><diffuse>0.0 0.75 1.0 1</diffuse></material>
+      </visual>
+      <collision name="gate2_post_right_col">
+        <pose>8.2 6.8 2.25 0 0 0.65</pose>
+        <geometry><cylinder><radius>0.08</radius><length>4.5</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate2_top_bar">
+        <pose>9 6 4.5 0 0 0.65</pose>
+        <geometry><box><size>0.16 2.6 0.16</size></box></geometry>
+        <material><diffuse>0.0 0.75 1.0 1</diffuse></material>
+      </visual>
+      <collision name="gate2_top_bar_col">
+        <pose>9 6 4.5 0 0 0.65</pose>
+        <geometry><box><size>0.16 2.6 0.16</size></box></geometry>
+      </collision>
+
+      <!--  Gate 2 Lower Threshold Marker at 1.8m  -->
+      <visual name="gate2_lower_bar">
+        <pose>9 6 1.8 0 0 0.65</pose>
+        <geometry><box><size>0.14 2.6 0.12</size></box></geometry>
+        <material><diffuse>0.0 0.45 0.7 1</diffuse></material>
+      </visual>
+      <collision name="gate2_lower_bar_col">
+        <pose>9 6 1.8 0 0 0.65</pose>
+        <geometry><box><size>0.14 2.6 0.12</size></box></geometry>
+      </collision>
+
+      <!--  ==  -->
+      <!--  GATE 3: High Apex Gate (Fluorescent Lime) -->
+      <!--  Position: (0, 10), Altitude: 4.8m         -->
+      <!--  ==  -->
+      <visual name="gate3_post_left">
+        <pose>-1.4 10 2.5 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>5.0</length></cylinder></geometry>
+        <material><diffuse>0.2 0.95 0.25 1</diffuse></material>
+      </visual>
+      <collision name="gate3_post_left_col">
+        <pose>-1.4 10 2.5 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>5.0</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate3_post_right">
+        <pose>1.4 10 2.5 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>5.0</length></cylinder></geometry>
+        <material><diffuse>0.2 0.95 0.25 1</diffuse></material>
+      </visual>
+      <collision name="gate3_post_right_col">
+        <pose>1.4 10 2.5 0 0 0</pose>
+        <geometry><cylinder><radius>0.08</radius><length>5.0</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate3_top_bar">
+        <pose>0 10 5.0 0 0 0</pose>
+        <geometry><box><size>2.96 0.16 0.16</size></box></geometry>
+        <material><diffuse>0.2 0.95 0.25 1</diffuse></material>
+      </visual>
+      <collision name="gate3_top_bar_col">
+        <pose>0 10 5.0 0 0 0</pose>
+        <geometry><box><size>2.96 0.16 0.16</size></box></geometry>
+      </collision>
+
+      <!--  Gate 3 Altitude Window Floor at 2.4m  -->
+      <visual name="gate3_lower_bar">
+        <pose>0 10 2.4 0 0 0</pose>
+        <geometry><box><size>2.96 0.14 0.12</size></box></geometry>
+        <material><diffuse>0.15 0.6 0.2 1</diffuse></material>
+      </visual>
+      <collision name="gate3_lower_bar_col">
+        <pose>0 10 2.4 0 0 0</pose>
+        <geometry><box><size>2.96 0.14 0.12</size></box></geometry>
+      </collision>
+
+      <!--  ==  -->
+      <!--  GATE 4: Return / Descent Gate (Gold/Yellow) -->
+      <!--  Position: (-8, 4), Altitude: 2.6m         -->
+      <!--  ==  -->
+      <visual name="gate4_post_left">
+        <pose>-7.2 4.8 1.4 0 0 -0.5</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.8</length></cylinder></geometry>
+        <material><diffuse>1.0 0.85 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate4_post_left_col">
+        <pose>-7.2 4.8 1.4 0 0 -0.5</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.8</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate4_post_right">
+        <pose>-8.8 3.2 1.4 0 0 -0.5</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.8</length></cylinder></geometry>
+        <material><diffuse>1.0 0.85 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate4_post_right_col">
+        <pose>-8.8 3.2 1.4 0 0 -0.5</pose>
+        <geometry><cylinder><radius>0.08</radius><length>2.8</length></cylinder></geometry>
+      </collision>
+
+      <visual name="gate4_top_bar">
+        <pose>-8 4 2.8 0 0 -0.5</pose>
+        <geometry><box><size>0.16 2.5 0.16</size></box></geometry>
+        <material><diffuse>1.0 0.85 0.0 1</diffuse></material>
+      </visual>
+      <collision name="gate4_top_bar_col">
+        <pose>-8 4 2.8 0 0 -0.5</pose>
+        <geometry><box><size>0.16 2.5 0.16</size></box></geometry>
+      </collision>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  6. SLALOM OBSTACLE PYLONS                  -->
+    <!--  ==========================================  -->
+    <link name="slalom_pylons_link">
+      <!--  Pylon 1: at (4, -4), Height 4m  -->
+      <visual name="pylon1_body">
+        <pose>4 -4 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.22</radius><length>4.0</length></cylinder></geometry>
+        <material><diffuse>0.95 0.25 0.1 1</diffuse></material>
+      </visual>
+      <visual name="pylon1_band1">
+        <pose>4 -4 1.3 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.4</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <visual name="pylon1_band2">
+        <pose>4 -4 2.7 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.4</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <collision name="pylon1_col">
+        <pose>4 -4 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>4.0</length></cylinder></geometry>
+      </collision>
+
+      <!--  Pylon 2: at (7.5, -2.5), Height 5.5m  -->
+      <visual name="pylon2_body">
+        <pose>7.5 -2.5 2.75 0 0 0</pose>
+        <geometry><cylinder><radius>0.22</radius><length>5.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.25 0.1 1</diffuse></material>
+      </visual>
+      <visual name="pylon2_band1">
+        <pose>7.5 -2.5 1.8 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <visual name="pylon2_band2">
+        <pose>7.5 -2.5 3.8 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <collision name="pylon2_col">
+        <pose>7.5 -2.5 2.75 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>5.5</length></cylinder></geometry>
+      </collision>
+
+      <!--  Pylon 3: at (-4, -5), Height 4m  -->
+      <visual name="pylon3_body">
+        <pose>-4 -5 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.22</radius><length>4.0</length></cylinder></geometry>
+        <material><diffuse>0.95 0.25 0.1 1</diffuse></material>
+      </visual>
+      <visual name="pylon3_band">
+        <pose>-4 -5 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <collision name="pylon3_col">
+        <pose>-4 -5 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>4.0</length></cylinder></geometry>
+      </collision>
+
+      <!--  Pylon 4: at (-6, 0), Height 5.5m  -->
+      <visual name="pylon4_body">
+        <pose>-6 0 2.75 0 0 0</pose>
+        <geometry><cylinder><radius>0.22</radius><length>5.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.25 0.1 1</diffuse></material>
+      </visual>
+      <visual name="pylon4_band1">
+        <pose>-6 0 2.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <visual name="pylon4_band2">
+        <pose>-6 0 4.0 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>0.5</length></cylinder></geometry>
+        <material><diffuse>0.95 0.95 0.95 1</diffuse></material>
+      </visual>
+      <collision name="pylon4_col">
+        <pose>-6 0 2.75 0 0 0</pose>
+        <geometry><cylinder><radius>0.23</radius><length>5.5</length></cylinder></geometry>
+      </collision>
+    </link>
+
+    <!--  ==========================================  -->
+    <!--  7. PRECISION WINDOW / APERTURE WALL         -->
+    <!--  Position: (-3, -1), testing tight transit   -->
+    <!--  Window cutout: 1.8m x 1.8m from Z=1.5 to 3.3 -->
+    <!--  ==========================================  -->
+    <link name="precision_wall_link">
+      <!--  Left side panel  -->
+      <visual name="wall_left_vis">
+        <pose>-3 -2.0 2.25 0 0 0</pose>
+        <geometry><box><size>0.2 1.4 4.5</size></box></geometry>
+        <material>
+          <ambient>0.25 0.28 0.32 1</ambient>
+          <diffuse>0.35 0.4 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="wall_left_col">
+        <pose>-3 -2.0 2.25 0 0 0</pose>
+        <geometry><box><size>0.2 1.4 4.5</size></box></geometry>
+      </collision>
+
+      <!--  Right side panel  -->
+      <visual name="wall_right_vis">
+        <pose>-3 0.0 2.25 0 0 0</pose>
+        <geometry><box><size>0.2 1.4 4.5</size></box></geometry>
+        <material>
+          <ambient>0.25 0.28 0.32 1</ambient>
+          <diffuse>0.35 0.4 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="wall_right_col">
+        <pose>-3 0.0 2.25 0 0 0</pose>
+        <geometry><box><size>0.2 1.4 4.5</size></box></geometry>
+      </collision>
+
+      <!--  Bottom panel (under window, Z: 0 to 1.5)  -->
+      <visual name="wall_bottom_vis">
+        <pose>-3 -1.0 0.75 0 0 0</pose>
+        <geometry><box><size>0.2 1.8 1.5</size></box></geometry>
+        <material>
+          <ambient>0.25 0.28 0.32 1</ambient>
+          <diffuse>0.35 0.4 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="wall_bottom_col">
+        <pose>-3 -1.0 0.75 0 0 0</pose>
+        <geometry><box><size>0.2 1.8 1.5</size></box></geometry>
+      </collision>
+
+      <!--  Top header panel (above window, Z: 3.3 to 4.5)  -->
+      <visual name="wall_top_vis">
+        <pose>-3 -1.0 3.9 0 0 0</pose>
+        <geometry><box><size>0.2 1.8 1.2</size></box></geometry>
+        <material>
+          <ambient>0.25 0.28 0.32 1</ambient>
+          <diffuse>0.35 0.4 0.45 1</diffuse>
+        </material>
+      </visual>
+      <collision name="wall_top_col">
+        <pose>-3 -1.0 3.9 0 0 0</pose>
+        <geometry><box><size>0.2 1.8 1.2</size></box></geometry>
+      </collision>
+
+      <!--  High-visibility window border rim  -->
+      <visual name="window_frame_bottom">
+        <pose>-3 -1.0 1.5 0 0 0</pose>
+        <geometry><box><size>0.24 1.8 0.06</size></box></geometry>
+        <material><diffuse>1.0 0.8 0.0 1</diffuse></material>
+      </visual>
+      <visual name="window_frame_top">
+        <pose>-3 -1.0 3.3 0 0 0</pose>
+        <geometry><box><size>0.24 1.8 0.06</size></box></geometry>
+        <material><diffuse>1.0 0.8 0.0 1</diffuse></material>
+      </visual>
+    </link>
+
+  </model>
+</sdf>

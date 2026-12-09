@@ -1,0 +1,17 @@
+[Unit]
+Description=ISDC 2027 Advisory Perception & Logging Service (Competition Mode - 0 FC Writes)
+After=multi-user.target
+Wants=multi-user.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO_DIR__
+ExecStart=__REPO_DIR__/.venv/bin/python __REPO_DIR__/scripts/run_isdc_competition.py --headless
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

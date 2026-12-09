@@ -1,0 +1,60 @@
+# Official ISDC 2027 Requirements Specification (Aligned with ISDC-2027-Rulebook.pdf)
+# Modes: Competition Mode (Manual Pilot + Advisory HUD, 0 FC writes)
+#        Personal Autonomous Mode (Isolated in isdc_autonomous/, NOT for ISDC competition)
+
+mission:
+  name: "ISDC 2027 (SPROS International Space Drone Challenge)"
+  finals_date: "2027-02-01"
+  venue: "Dayananda Sagar University, Bengaluru South"
+  terrain: "Sproscape (Simulated Mars: red soil, craters, rocks, rifts, quarry fines)"
+  drone_max_weight_kg: 2.0 # HARD CEILING: < 2 kg AUW (Rulebook Sec 2.2)
+  max_range_m: 500.0 # Expected max distance from base station (Sec 1.8)
+  max_altitude_agl_ft: 25.0 # HARD CEILING: Immediate disqualification if exceeded
+  mission_altitudes_ft: [10.0, 15.0, 20.0, 25.0]
+  science_sampling_altitudes_ft: [10.0, 15.0, 20.0] # Judge-assigned per zone (Sec 3.2.1)
+  sensor_drop_zone_diameter_cm: 30.0 # AA battery (50x14mm, 15-31g) target (Sec 3.2.3)
+  solar_panel_dimensions_m: [0.4, 1.0] # Table-mounted 0.4-1.0m high (Sec 3.3.4)
+  search_radius_m: 50.0 # 50m vicinity survey radius around solar panel (Sec 3.3.1)
+  setup_time_limit_minutes: 10.0
+  packup_time_limit_minutes: 5.0
+  science_mission_time_minutes: 10.0 # Semi-Final (Sec 3.2)
+  tech_mission_time_minutes: 15.0 # Final (Sec 3.3)
+  post_flight_report_window_minutes: 15.0
+
+perception:
+  mode: "Advisory-Only (Pilot HUD Overlays and 15-Min Presentation Reports)"
+  flight_controller_write_path: false # STRICT COMPETITION GUARD (isdc_core & isdc_competition)
+  dual_mode_isolation: true # Personal autonomy isolated in isdc_autonomous/
+
+detection_targets:
+  recall:
+    seen_objects:
+      at_10ft_min_percent: 90.0
+      at_15ft_min_percent: 85.0
+      at_20ft_min_percent: 80.0
+      at_25ft_min_percent: 75.0
+    unseen_objects_zero_shot:
+      at_10ft_min_percent: 80.0
+      at_15ft_min_percent: 75.0
+      at_20ft_min_percent: 70.0
+      at_25ft_min_percent: 65.0
+    soil_blending_objects:
+      at_15ft_min_percent: 70.0
+  false_alarms:
+    max_false_candidates_per_minute: 2.0
+    max_false_candidates_per_image: 0.25
+
+timing_and_latency:
+  pilot_hud_sustained_fps: 20.0
+  inference_sustained_fps_pi: 10.0
+  inference_sustained_fps_laptop: 30.0
+  glass_to_glass_latency_p50_ms: 80.0
+  glass_to_glass_latency_p95_ms: 150.0
+  max_frame_age_ms: 200.0
+
+compute_and_thermals:
+  sustained_runtime_minutes: 20.0 # 15 min mission + 5 min safety margin
+  max_pi_cpu_temp_c: 75.0
+  max_laptop_gpu_temp_c: 82.0
+  max_ram_usage_growth_mb_per_hour: 50.0 # Leak detector limit
+  cold_boot_to_ready_seconds: 45.0 # Must easily fit in 10-minute setup window

@@ -1,0 +1,15 @@
+{
+  "image_id": "synth_00007_alt25ft.jpg",
+  "sample_index": 7,
+  "agl_altitude_ft": 25.0,
+  "gsd_mm_per_px": 2.25,
+  "sun_angle_deg": 49.98441597325786,
+  "is_hard_negative": false,
+  "num_objects": 3,
+  "objects_present": [
+    "soil_blending_object",
+    "aa_battery",
+    "solar_table"
+  ],
+  "synthetic": true
+}

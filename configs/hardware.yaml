@@ -1,0 +1,76 @@
+# Universal Hardware Profile for Custom ISDC 2027 Drone
+# Designed to auto-adapt across Raspberry Pi 4B / 5 (8GB), 4S / 6S LiPo,
+# USB UVC Nadir + Caddx FPV, Pixhawk 6C Mini (ArduCopter), and ESP LoRa.
+# Any unfinalized hardware details remain configurable or "auto" — zero hardcoding.
+
+compute_profile:
+  board: "auto" # "auto" | "rpi_5" | "rpi_4b" | "laptop"
+  ram_gb: 8
+  deployment_mode: "hybrid" # "onboard_pi" | "base_station_laptop" | "hybrid"
+  inference_stride: "auto" # "auto" -> 1 on Pi 5 / Laptop, 2 on Pi 4B
+  max_cpu_temp_c: 75.0
+
+power:
+  battery_cells: "auto" # "auto" (infers 3S/4S/6S from resting voltage) | 4 | 6
+  warn_per_cell_v: 3.55  # 4S: 14.2V | 6S: 21.3V
+  rtl_per_cell_v: 3.45   # 4S: 13.8V | 6S: 20.7V
+  critical_per_cell_v: 3.30 # 4S: 13.2V | 6S: 19.8V
+
+cameras:
+  nadir:
+    id: "cam0"
+    role: "nadir" # Downward search, 30 cm drop reticle, solar panel before/after
+    backend: "auto" # "auto" | "opencv_uvc" | "picamera2" | "rtsp_mjpeg"
+    source: "auto" # "auto" checks /dev/v4l/by-id/* then index 0, or set explicit path/index
+    fourcc: "MJPG" # Force MJPG on USB UVC to avoid YUYV bandwidth bottleneck
+    buffersize: 1
+    width: 1280
+    height: 720
+    fps: 15
+    pitch_deg: -90.0
+    fov_h_deg: 66.0
+    fov_v_deg: 41.0
+    run_detection: true
+    record_stills: true
+    max_frame_age_ms: 200.0
+
+  forward_fpv:
+    id: "cam1"
+    role: "forward" # Forward pilot navigation (Caddx FPV)
+    hardware_family: "caddx_fpv" # Supports Caddx Analog (VRX capture) or Digital HD (Walksnail/Vista)
+    capture_enabled: false # Set true if VRX/UVC capture card is attached to laptop or RPi
+    backend: "auto" # "auto" | "opencv_uvc" | "picamera2" | "rtsp_mjpeg"
+    source: 1
+    fourcc: "MJPG"
+    buffersize: 1
+    width: 640
+    height: 480
+    fps: 30
+    pitch_deg: -15.0
+    fov_h_deg: 110.0
+    fov_v_deg: 80.0
+    run_detection: false
+    record_stills: false
+    msp_osd_port: "SERIAL4" # On Pixhawk 6C Mini for Caddx Digital (OSD_TYPE=5, SERIAL4_PROTOCOL=42)
+
+pixhawk_mavlink:
+  board: "pixhawk_6c_mini"
+  firmware: "arducopter"
+  read_only: true # STRICT INVARIANT for isdc_core/ and isdc_competition/
+  connection_string: "auto" # "auto" probes /dev/ttyAMA0, /dev/serial0, /dev/ttyACM0, udpin:127.0.0.1:14550
+  baud: 921600
+  fallback_bauds: [115200, 57600]
+  agl_source: "auto" # "rangefinder" | "relative_alt" | "auto"
+  stale_timeout_ms: 1500.0
+
+esp_lora:
+  enabled: true
+  board: "esp32_or_esp8266_tbd"
+  lora_band: "IN865_OR_433_TBD" # India DoT WPC unlicensed bands ONLY: IN865 (865-868 MHz) or 433 MHz. NEVER 915 MHz!
+  transport: "auto" # "auto" | "serial" | "udp"
+  port: "auto" # "auto" probes /dev/serial/by-id/*, /dev/ttyUSB*, /dev/ttyACM*
+  baud: 115200
+  udp_host: "0.0.0.0"
+  udp_port: 14560
+  stale_timeout_ms: 2000.0
+  kill_switch_hardware_independent: true # RPi can observe state read-only, never suppress/override

@@ -1,0 +1,15 @@
+{
+  "image_id": "synth_00040_alt10ft.jpg",
+  "sample_index": 40,
+  "agl_altitude_ft": 10.0,
+  "gsd_mm_per_px": 0.9,
+  "sun_angle_deg": 31.009631241398445,
+  "is_hard_negative": false,
+  "num_objects": 3,
+  "objects_present": [
+    "solar_table",
+    "instrument_box",
+    "soil_blending_object"
+  ],
+  "synthetic": true
+}

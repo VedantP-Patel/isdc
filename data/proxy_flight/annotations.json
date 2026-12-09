@@ -1,0 +1,234 @@
+{
+  "description": "Proxy Arena Test Flight Ground Truth Annotations for ISDC 2027 R&DO / IDMO",
+  "arena": "Sproscape Simulated Mars Arena, Bangalore",
+  "frames": [
+    {
+      "frame_id": 1,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.39 PM (1).jpeg",
+      "targets": [
+        {
+          "class": "orange_traffic_cone",
+          "box_xyxy": [
+            336,
+            307,
+            359,
+            356
+          ]
+        },
+        {
+          "class": "orange_traffic_cone",
+          "box_xyxy": [
+            555,
+            303,
+            578,
+            324
+          ]
+        },
+        {
+          "class": "orange_traffic_cone",
+          "box_xyxy": [
+            478,
+            287,
+            518,
+            310
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 2,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.39 PM (2).jpeg",
+      "targets": [
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            408,
+            158,
+            434,
+            184
+          ]
+        },
+        {
+          "class": "chalk_survey_zone",
+          "box_xyxy": [
+            46,
+            0,
+            615,
+            473
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 3,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.39 PM.jpeg",
+      "targets": [
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            333,
+            254,
+            362,
+            273
+          ]
+        },
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            172,
+            96,
+            231,
+            141
+          ]
+        },
+        {
+          "class": "chalk_survey_zone",
+          "box_xyxy": [
+            48,
+            0,
+            613,
+            467
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 7,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.41 PM (1).jpeg",
+      "targets": [
+        {
+          "class": "yellow_hazard_marker",
+          "box_xyxy": [
+            242,
+            222,
+            297,
+            287
+          ]
+        },
+        {
+          "class": "yellow_hazard_marker",
+          "box_xyxy": [
+            325,
+            397,
+            363,
+            439
+          ]
+        },
+        {
+          "class": "rectangular_toolkit_box",
+          "box_xyxy": [
+            553,
+            240,
+            573,
+            257
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 8,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.41 PM.jpeg",
+      "targets": [
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            123,
+            329,
+            146,
+            359
+          ]
+        },
+        {
+          "class": "chalk_survey_zone",
+          "box_xyxy": [
+            441,
+            397,
+            489,
+            432
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 9,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.42 PM (1).jpeg",
+      "targets": [
+        {
+          "class": "9_inch_traffic_cone",
+          "box_xyxy": [
+            236,
+            213,
+            279,
+            263
+          ]
+        },
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            227,
+            323,
+            246,
+            344
+          ]
+        },
+        {
+          "class": "chalk_survey_zone",
+          "box_xyxy": [
+            94,
+            20,
+            583,
+            452
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 12,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.43 PM (1).jpeg",
+      "targets": [
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            320,
+            95,
+            399,
+            148
+          ]
+        },
+        {
+          "class": "yellow_hazard_marker",
+          "box_xyxy": [
+            263,
+            278,
+            308,
+            315
+          ]
+        }
+      ]
+    },
+    {
+      "frame_id": 13,
+      "filename": "WhatsApp Image 2026-10-21 at 7.13.43 PM.jpeg",
+      "targets": [
+        {
+          "class": "cyan_blue_tool",
+          "box_xyxy": [
+            62,
+            270,
+            109,
+            311
+          ]
+        },
+        {
+          "class": "rectangular_toolkit_box",
+          "box_xyxy": [
+            417,
+            250,
+            431,
+            262
+          ]
+        }
+      ]
+    }
+  ]
+}

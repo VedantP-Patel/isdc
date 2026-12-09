@@ -1,0 +1,44 @@
+# Dataset configuration for ISDC 2027 Perception Subsystem
+# Status: Initial Template
+
+paths:
+  raw_stills_dir: "data/raw_stills"
+  raw_fpv_video_dir: "data/raw_fpv_video"
+  processed_dir: "data/processed"
+  annotations_dir: "data/annotations"
+  synthetic_dir: "data/synthetic"
+
+splits:
+  split_strategy: "by_flight" # STRICT: No random shuffle across frames
+  held_out_unseen_flights: ["FLIGHT_08"]
+  hard_negatives_target_ratio: 0.20 # 20% frames with zero objects
+
+classes:
+  search_stage:
+    num_classes: 1
+    names: ["object"] # Single-class anomaly search
+  identify_stage:
+    seen_categories:
+      - "traffic_cone"
+      - "boundary_flag"
+      - "hammer"
+      - "wrench"
+      - "screwdriver"
+      - "pliers"
+      - "instrument_box"
+      - "sensor_cube"
+      - "cloth_patch"
+      - "metal_can"
+      - "pvc_elbow"
+      - "red_brick"
+      - "cardboard_box"
+      - "terra_cotta"
+    held_out_unseen_categories:
+      - "trowel"
+      - "pipe_wrench"
+      - "tripod_stand"
+      - "survey_prism"
+      - "camo_pouch"
+      - "thermal_foil"
+      - "purple_bracket"
+      - "aa_battery"

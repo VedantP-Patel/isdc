@@ -1,0 +1,14 @@
+{
+  "image_id": "synth_00006_alt20ft.jpg",
+  "sample_index": 6,
+  "agl_altitude_ft": 20.0,
+  "gsd_mm_per_px": 1.8,
+  "sun_angle_deg": 58.3806696227853,
+  "is_hard_negative": false,
+  "num_objects": 2,
+  "objects_present": [
+    "solar_table",
+    "aa_battery"
+  ],
+  "synthetic": true
+}

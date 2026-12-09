@@ -1,0 +1,13 @@
+{
+  "image_id": "synth_00045_alt15ft.jpg",
+  "sample_index": 45,
+  "agl_altitude_ft": 15.0,
+  "gsd_mm_per_px": 1.35,
+  "sun_angle_deg": 39.76570828919121,
+  "is_hard_negative": false,
+  "num_objects": 1,
+  "objects_present": [
+    "sensor_cube"
+  ],
+  "synthetic": true
+}

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isdc-2027"
+version = "0.2.0"
+description = "Unified ISDC 2027 Drone Software Stack: Perception, Dual-Cam Advisory HUD, Telemetry/ESP Hardware & Personal Autonomy"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "ISDC 2027 Team"}
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "opencv-python>=4.8.0",
+    "pyyaml>=6.0",
+    "psutil>=5.9.0",
+    "pillow>=9.5.0",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "flake8>=6.0.0",
+]
+hardware = [
+    "pymavlink>=2.4.41",
+    "pyserial>=3.5",
+]
+training = [
+    "torch>=2.1.0",
+    "torchvision>=0.16.0",
+    "ultralytics>=8.1.0",
+    "tqdm>=4.65.0",
+    "matplotlib>=3.7.0",
+    "albumentations>=1.3.1",
+]
+edge = [
+    "onnxruntime>=1.16.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["isdc_core*", "isdc_competition*", "isdc_autonomous*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

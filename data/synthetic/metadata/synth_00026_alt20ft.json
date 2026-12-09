@@ -1,0 +1,13 @@
+{
+  "image_id": "synth_00026_alt20ft.jpg",
+  "sample_index": 26,
+  "agl_altitude_ft": 20.0,
+  "gsd_mm_per_px": 1.8,
+  "sun_angle_deg": 43.809170534490335,
+  "is_hard_negative": false,
+  "num_objects": 1,
+  "objects_present": [
+    "solar_table"
+  ],
+  "synthetic": true
+}

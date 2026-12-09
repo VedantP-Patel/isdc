@@ -1,0 +1,36 @@
+# ISDC 2027 Competition Mode Configuration
+# Official Rulebook Compliance: Manual Piloting Only | Zero Flight Controller Write Path
+
+mode:
+  name: "isdc_manual_advisory"
+  competition_compliant: true
+  allow_fc_actuation: false # MUST REMAIN FALSE FOR ISDC 2027
+
+hud:
+  layout: "pip" # "pip" | "split" | "nadir_only" | "fpv_only"
+  pip_scale: 0.28
+  always_show_agl: true # Mandatory ISDC Sec 1.8 surface-elevation display
+  altitude_warning_ft: 22.0
+  altitude_ceiling_ft: 25.0 # Hard disqualification ceiling
+  show_drop_reticle: true # 30 cm AA-battery target alignment overlay on Nadir view
+  show_esp_sensors: true
+  show_battery_telemetry: true
+  show_kill_switch_status: true
+
+missions:
+  science:
+    max_duration_min: 10.0
+    zones: 3
+    sampling_altitudes_ft: [10.0, 15.0, 20.0]
+    min_atmospheric_samples_per_zone: 2
+    sensor_sample_type: "AA_battery_50x14mm_15_31g"
+    drop_zone_diameter_cm: 30.0
+    post_mission_prep_min: 15.0
+  technology:
+    max_duration_min: 15.0
+    solar_panel_size_m: [0.4, 1.0]
+    solar_panel_height_m: [0.4, 1.0]
+    vicinity_survey_radius_m: 50.0
+    vicinity_min_objects: 3
+    vicinity_max_objects: 5
+    post_mission_prep_min: 15.0

@@ -1,0 +1,32 @@
+# Training configuration for Stage 1 Search Detector
+# Status: Stage A Draft
+
+model:
+  architecture: "yolo_nano_oneclass" # Baseline lightweight model
+  pretrained_weights: "yolov8n.pt" # Or RT-DETR-R18 / YOLOv10n
+  num_classes: 1
+  input_resolution: [640, 640] # Base input resolution
+
+hyperparameters:
+  epochs: 80
+  batch_size: 16
+  learning_rate_init: 0.001
+  optimizer: "AdamW"
+  weight_decay: 0.0005
+  early_stopping_patience: 12
+  seed: 42
+
+augmentations:
+  # Calibrated for Bangalore harsh sunlight and reddish soil
+  hsv_h: 0.015
+  hsv_s: 0.4
+  hsv_v: 0.4
+  degrees: 180.0 # Full aerial rotation invariant
+  translate: 0.1
+  scale: 0.5
+  fliplr: 0.5
+  flipud: 0.5
+  mosaic: 1.0
+  mixup: 0.15
+  motion_blur_prob: 0.25 # Simulates drone vibration
+  gaussian_noise_prob: 0.20 # Simulates sensor noise

@@ -1,0 +1,32 @@
+# Runtime and Pipeline Configuration
+# Status: Stage A Draft
+
+pipeline:
+  deployment_mode: "hybrid" # "onboard_pi", "base_station_laptop", or "hybrid"
+  max_queue_depth: 3 # Bounded queue: drop older frames to guarantee freshness
+  max_frame_age_ms: 200 # Frames older than this are dropped from live HUD
+  burst_frame_count: 3 # Number of consecutive frames for burst sharpness selection
+
+preprocessing:
+  apply_clahe: true
+  clahe_clip_limit: 2.0
+  clahe_tile_grid_size: [8, 8]
+  min_blur_laplacian_var: 22.0 # Calibrated for 640x480 analog streams
+  apply_transmission_denoise: true
+  enable_fisheye_mask: true
+  enable_shadow_pairing: true
+  sun_shadow_angle_deg: 45.0
+
+overlay:
+  display_altitude_hud: true
+  altitude_warning_ceiling_ft: 22.0 # Warns pilot before 25.0 ft disqualification
+  hud_layout: "pip" # "pip" | "split" | "nadir_only" | "fpv_only"
+  pip_scale: 0.28
+  show_candidate_chips: true
+  show_drop_reticle: true
+  show_esp_sensors: true
+  show_battery_telemetry: true
+  max_visible_candidates: 4
+  chip_thumbnail_size: [128, 128]
+  save_detections_json: true
+  record_raw_frames: true

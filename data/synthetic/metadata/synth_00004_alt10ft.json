@@ -1,0 +1,15 @@
+{
+  "image_id": "synth_00004_alt10ft.jpg",
+  "sample_index": 4,
+  "agl_altitude_ft": 10.0,
+  "gsd_mm_per_px": 0.9,
+  "sun_angle_deg": 61.942038437709314,
+  "is_hard_negative": false,
+  "num_objects": 3,
+  "objects_present": [
+    "tool_hammer",
+    "soil_blending_object",
+    "sensor_cube"
+  ],
+  "synthetic": true
+}

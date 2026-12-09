@@ -1,0 +1,14 @@
+{
+  "image_id": "synth_00028_alt10ft.jpg",
+  "sample_index": 28,
+  "agl_altitude_ft": 10.0,
+  "gsd_mm_per_px": 0.9,
+  "sun_angle_deg": 22.31109755910269,
+  "is_hard_negative": false,
+  "num_objects": 2,
+  "objects_present": [
+    "instrument_box",
+    "tool_hammer"
+  ],
+  "synthetic": true
+}

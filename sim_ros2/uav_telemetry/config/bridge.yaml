@@ -1,0 +1,40 @@
+# ROS 2 <-> Gazebo Bridge Configuration for Drone Simulation
+
+# Simulation Clock
+- topic_name: "/clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS
+
+# Velocity Command: ROS 2 /drone/cmd_vel -> Gazebo /drone/gazebo/command/twist
+- ros_topic_name: "/drone/cmd_vel"
+  gz_topic_name: "/drone/gazebo/command/twist"
+  ros_type_name: "geometry_msgs/msg/Twist"
+  gz_type_name: "gz.msgs.Twist"
+  direction: ROS_TO_GZ
+
+# Odometry
+- topic_name: "/drone/odometry"
+  ros_type_name: "nav_msgs/msg/Odometry"
+  gz_type_name: "gz.msgs.Odometry"
+  direction: GZ_TO_ROS
+
+# IMU
+- topic_name: "/drone/imu"
+  ros_type_name: "sensor_msgs/msg/Imu"
+  gz_type_name: "gz.msgs.IMU"
+  direction: GZ_TO_ROS
+
+# GPS / NavSat -> /mavros/global_position/global
+- ros_topic_name: "/mavros/global_position/global"
+  gz_topic_name: "/drone/navsat"
+  ros_type_name: "sensor_msgs/msg/NavSatFix"
+  gz_type_name: "gz.msgs.NavSat"
+  direction: GZ_TO_ROS
+
+# Air Pressure -> /sensor/pressure
+- ros_topic_name: "/sensor/pressure"
+  gz_topic_name: "/drone/air_pressure"
+  ros_type_name: "sensor_msgs/msg/FluidPressure"
+  gz_type_name: "gz.msgs.FluidPressure"
+  direction: GZ_TO_ROS

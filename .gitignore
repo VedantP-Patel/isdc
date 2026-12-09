@@ -1,0 +1,33 @@
+# Python / Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Logs, Artifacts & Evidence Exports
+results/
+offline_bundle/
+*.log
+*.bag
+*.tlog
+
+# ROS 2 Build Artifacts (if built locally)
+sim_ros2/build/
+sim_ros2/install/
+sim_ros2/log/
+
+# Weights (keep small baseline ONNX; ignore huge checkpoints)
+*.pt
+*.pth
+*.engine
+!models/stage1_search.onnx
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db

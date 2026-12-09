@@ -1,0 +1,11 @@
+{
+  "image_id": "synth_00030_alt20ft.jpg",
+  "sample_index": 30,
+  "agl_altitude_ft": 20.0,
+  "gsd_mm_per_px": 1.8,
+  "sun_angle_deg": 52.16493044677003,
+  "is_hard_negative": true,
+  "num_objects": 0,
+  "objects_present": [],
+  "synthetic": true
+}

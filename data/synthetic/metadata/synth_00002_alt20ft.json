@@ -1,0 +1,15 @@
+{
+  "image_id": "synth_00002_alt20ft.jpg",
+  "sample_index": 2,
+  "agl_altitude_ft": 20.0,
+  "gsd_mm_per_px": 1.8,
+  "sun_angle_deg": 34.48627363949232,
+  "is_hard_negative": false,
+  "num_objects": 3,
+  "objects_present": [
+    "instrument_box",
+    "soil_blending_object",
+    "traffic_cone"
+  ],
+  "synthetic": true
+}

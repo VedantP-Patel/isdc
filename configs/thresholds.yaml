@@ -1,0 +1,20 @@
+# Confidence and NMS Thresholds
+# Calibrated to balance recall against pilot cognitive load (<= 2 false alarms/min)
+
+search_stage:
+  confidence_threshold: 0.35 # Low threshold for high initial search recall
+  nms_iou_threshold: 0.45
+  min_box_area_pixels: 12 # Supports small hardware (5cm nails/shafts at 15-20ft)
+  edge_margin_pixels: 8 # Filter border clipping artifacts
+  min_aspect_ratio_linear: 2.2 # Elongated tool/nail aspect threshold
+  cfar_shadow_std_factor: 2.2 # Statistical threshold multiplier for shadow relief
+
+identify_stage:
+  confidence_confirmation_threshold: 0.65 # High confidence required to flag pilot
+  top_k_candidates_per_pass: 5
+
+tiling:
+  enabled: true
+  tile_size: [640, 640]
+  tile_overlap_ratio: 0.20
+  tile_nms_iou_threshold: 0.40

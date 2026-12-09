@@ -1,0 +1,34 @@
+# Personal Autonomous Mode Configuration (isdc_autonomous/)
+# WARNING: STRICTLY FOR PERSONAL R&D / NON-ISDC USE ONLY!
+# Official ISDC 2027 rules prohibit autonomous flight (Rulebook Preface, p. 2).
+
+safety:
+  personal_use_only: true
+  allow_fc_actuation: false # Must be explicitly enabled + --confirm-not-isdc-competition CLI flag
+  max_altitude_ft: 22.0 # Hard software ceiling below 25 ft
+  yield_on_rc_mode_change: true # Immediately yield if pilot switches RC out of GUIDED
+  battery_rtl_per_cell_v: 3.45 # Auto-RTL for 4S (13.8V) or 6S (20.7V)
+  command_rate_hz: 10.0
+  guided_timeout_s: 30.0
+
+science_mission:
+  takeoff_alt_ft: 15.0
+  zone_waypoints_local_m: # Relative offsets [north_m, east_m, target_alt_ft] for personal field/SITL
+    - [10.0, 0.0, 10.0]
+    - [20.0, 10.0, 15.0]
+    - [10.0, 20.0, 20.0]
+  hover_sample_seconds: 4.0
+  min_samples_per_zone: 2
+  drop_hover_alt_ft: 6.0
+  servo_channel: 9
+  servo_release_pwm: 2000
+  servo_close_pwm: 1100
+
+tech_mission:
+  takeoff_alt_ft: 15.0
+  solar_panel_offset_m: [12.0, 0.0, 6.0] # [north_m, east_m, alt_ft]
+  clean_pass_speed_m_s: 0.6
+  clean_duration_s: 5.0
+  survey_radius_m: 50.0
+  survey_grid_spacing_m: 12.0
+  survey_alt_ft: 15.0

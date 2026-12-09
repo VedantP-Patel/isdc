@@ -1,0 +1,15 @@
+{
+  "image_id": "synth_00008_alt10ft.jpg",
+  "sample_index": 8,
+  "agl_altitude_ft": 10.0,
+  "gsd_mm_per_px": 0.9,
+  "sun_angle_deg": 67.0354335546381,
+  "is_hard_negative": false,
+  "num_objects": 3,
+  "objects_present": [
+    "soil_blending_object",
+    "sensor_cube",
+    "aa_battery"
+  ],
+  "synthetic": true
+}

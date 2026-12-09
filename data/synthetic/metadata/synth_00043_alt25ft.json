@@ -1,0 +1,14 @@
+{
+  "image_id": "synth_00043_alt25ft.jpg",
+  "sample_index": 43,
+  "agl_altitude_ft": 25.0,
+  "gsd_mm_per_px": 2.25,
+  "sun_angle_deg": 34.30277919191482,
+  "is_hard_negative": false,
+  "num_objects": 2,
+  "objects_present": [
+    "tool_hammer",
+    "soil_blending_object"
+  ],
+  "synthetic": true
+}
