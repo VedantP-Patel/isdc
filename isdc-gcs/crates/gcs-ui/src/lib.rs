@@ -456,105 +456,146 @@ impl eframe::App for GcsApp {
         let rx_norm = self.reticle_x_spring.step((dx_m * 0.04).clamp(-0.35, 0.35), dt, 16.0, reduced_motion);
         let ry_norm = self.reticle_y_spring.step((dy_m * 0.04).clamp(-0.35, 0.35), dt, 16.0, reduced_motion);
 
-        // 1:1 DroneDex Bottom Navigation Dock
+        // 1:1 DroneDex Bottom Navigation Dock (Exact minimal layout: Logo left, 4 icon tabs center, Pilot right)
         egui::TopBottomPanel::bottom("dronedex_bottom_dock")
             .exact_height(56.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(theme::BG_DOCK).inner_margin(egui::Margin::symmetric(18.0, 10.0)))
+            .frame(egui::Frame::none().fill(theme::BG_DOCK).inner_margin(egui::Margin::symmetric(22.0, 10.0)))
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Left: Logo + ISDC-GCS
-                    let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    let lp = ui.painter_at(logo_rect);
-                    let lc = logo_rect.center();
-                    lp.add(egui::Shape::convex_polygon(
-                        vec![
-                            lc + egui::vec2(0.0, -9.0),
-                            lc + egui::vec2(9.0, 0.0),
-                            lc + egui::vec2(0.0, 9.0),
-                            lc + egui::vec2(-9.0, 0.0),
-                        ],
-                        theme::ACCENT_LIME,
-                        egui::Stroke::NONE,
-                    ));
-                    ui.add_space(4.0);
-                    ui.colored_label(theme::TEXT_PRIMARY, egui::RichText::new("ISDC-GCS").strong().size(15.0));
+                // Keyboard shortcuts so all controls work cleanly without cluttering the 1:1 dock
+                if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+                    self.layout_mode = self.layout_mode.next();
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+                    self.swapped_cams = !self.swapped_cams;
+                    let _ = self.cam_swap_tx.send(self.swapped_cams);
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                    self.show_loupe = !self.show_loupe;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                    self.recording = !self.recording;
+                    if self.recording && self.recorder.is_none() {
+                        let path = PathBuf::from(&self.output_dir).join("telemetry_bookmarks.jsonl");
+                        self.recorder = Some(FlightRecorder::spawn(path));
+                    }
+                }
 
-                    ui.add_space(28.0);
+                let dock_rect = ui.max_rect();
+                let dp = ui.painter();
 
-                    // Center: 4 Clean Pill Tabs + Quick Controls
-                    let nav_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
-                        let fill = if active { egui::Color32::WHITE } else { egui::Color32::TRANSPARENT };
-                        let fg = if active { theme::BG_DOCK } else { theme::TEXT_MUTED };
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(label).strong().size(11.5).color(fg))
-                                .fill(fill)
-                                .rounding(9.0)
-                                .min_size(egui::vec2(46.0, 32.0)),
-                        )
-                        .clicked()
-                    };
-                    if nav_btn(ui, "HUD", self.active_tab == ActiveTab::FlightHud) {
-                        self.active_tab = ActiveTab::FlightHud;
-                    }
-                    if nav_btn(ui, "MAP", self.active_tab == ActiveTab::MapAndMission) {
-                        self.active_tab = ActiveTab::MapAndMission;
-                    }
-                    if nav_btn(ui, "LOG", self.active_tab == ActiveTab::BenchAndLogs) {
-                        self.active_tab = ActiveTab::BenchAndLogs;
-                    }
-                    if nav_btn(ui, "CFG", self.active_tab == ActiveTab::Settings) {
-                        self.active_tab = ActiveTab::Settings;
-                    }
+                // Left: Folded-wing white geometric emblem + ISDC-GCS
+                let lc = egui::pos2(dock_rect.left() + 14.0, dock_rect.center().y);
+                dp.add(egui::Shape::convex_polygon(
+                    vec![
+                        lc + egui::vec2(-10.0, -4.0),
+                        lc + egui::vec2(-2.0, -10.0),
+                        lc + egui::vec2(2.0, 2.0),
+                        lc + egui::vec2(-6.0, 10.0),
+                    ],
+                    egui::Color32::WHITE,
+                    egui::Stroke::NONE,
+                ));
+                dp.add(egui::Shape::convex_polygon(
+                    vec![
+                        lc + egui::vec2(2.0, -4.0),
+                        lc + egui::vec2(10.0, -8.0),
+                        lc + egui::vec2(6.0, 8.0),
+                        lc + egui::vec2(-1.0, 10.0),
+                    ],
+                    egui::Color32::from_rgb(200, 208, 220),
+                    egui::Stroke::NONE,
+                ));
+                dp.text(
+                    lc + egui::vec2(18.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "ISDC-GCS",
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::WHITE,
+                );
 
-                    ui.add_space(14.0);
-                    if ui.add(egui::Button::new(egui::RichText::new(format!("Layout: {}", self.layout_mode.label())).size(11.0)).fill(theme::BG_ELEVATED).rounding(8.0)).clicked() {
-                        self.layout_mode = self.layout_mode.next();
+                // Center: 4 clean vector icon buttons (HUD, MAP, LOG, CFG)
+                let tabs = [
+                    (ActiveTab::FlightHud, 0usize, "HUD (Flight)"),
+                    (ActiveTab::MapAndMission, 1usize, "MAP (Mission)"),
+                    (ActiveTab::BenchAndLogs, 2usize, "LOG (Bench)"),
+                    (ActiveTab::Settings, 3usize, "CFG (Settings)"),
+                ];
+                let spacing = 46.0_f32;
+                let start_x = dock_rect.center().x - 1.5 * spacing;
+                for (tab, idx, tip) in tabs {
+                    let ic = egui::pos2(start_x + idx as f32 * spacing, dock_rect.center().y);
+                    let btn_rect = egui::Rect::from_center_size(ic, egui::vec2(30.0, 30.0));
+                    let resp = ui.interact(btn_rect, ui.id().with(("dock_tab", idx)), egui::Sense::click()).on_hover_text(tip);
+                    if resp.clicked() {
+                        self.active_tab = tab;
                     }
-                    if ui.add(egui::Button::new(egui::RichText::new("Swap").size(11.0)).fill(theme::BG_ELEVATED).rounding(8.0)).clicked() {
-                        self.swapped_cams = !self.swapped_cams;
-                        let _ = self.cam_swap_tx.send(self.swapped_cams);
+                    let active = self.active_tab == tab;
+                    let fg = if active { theme::BG_DOCK } else if resp.hovered() { egui::Color32::WHITE } else { theme::TEXT_MUTED };
+                    if active {
+                        dp.rect_filled(egui::Rect::from_center_size(ic, egui::vec2(24.0, 24.0)), 6.0, egui::Color32::WHITE);
                     }
-                    let loupe_fg = if self.show_loupe { theme::ACCENT_LIME } else { theme::TEXT_MUTED };
-                    if ui.add(egui::Button::new(egui::RichText::new("Loupe").size(11.0).color(loupe_fg)).fill(theme::BG_ELEVATED).rounding(8.0)).clicked() {
-                        self.show_loupe = !self.show_loupe;
-                    }
-                    let rec_col = if self.recording { theme::SEMANTIC_CRIT } else { theme::TEXT_MUTED };
-                    if ui.add(egui::Button::new(egui::RichText::new(if self.recording { "REC ●" } else { "REC" }).size(11.0).color(rec_col)).fill(theme::BG_ELEVATED).rounding(8.0)).clicked() {
-                        self.recording = !self.recording;
-                        if self.recording && self.recorder.is_none() {
-                            let path = PathBuf::from(&self.output_dir).join("telemetry_bookmarks.jsonl");
-                            self.recorder = Some(FlightRecorder::spawn(path));
+                    match idx {
+                        0 => {
+                            // Home / HUD icon
+                            dp.add(egui::Shape::convex_polygon(
+                                vec![
+                                    ic + egui::vec2(0.0, -7.0),
+                                    ic + egui::vec2(7.0, -1.0),
+                                    ic + egui::vec2(5.0, -1.0),
+                                    ic + egui::vec2(5.0, 6.0),
+                                    ic + egui::vec2(-5.0, 6.0),
+                                    ic + egui::vec2(-5.0, -1.0),
+                                    ic + egui::vec2(-7.0, -1.0),
+                                ],
+                                fg,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        1 => {
+                            // Radar / Pie icon
+                            dp.circle_stroke(ic, 7.0, egui::Stroke::new(1.8_f32, fg));
+                            dp.line_segment([ic, ic + egui::vec2(0.0, -7.0)], egui::Stroke::new(1.8_f32, fg));
+                            dp.line_segment([ic, ic + egui::vec2(6.0, 3.0)], egui::Stroke::new(1.8_f32, fg));
+                        }
+                        2 => {
+                            // Target / Center-dot icon
+                            dp.rect_stroke(egui::Rect::from_center_size(ic, egui::vec2(12.0, 12.0)), 3.0, egui::Stroke::new(1.8_f32, fg));
+                            dp.circle_filled(ic, 2.5, fg);
+                        }
+                        _ => {
+                            // Pulse / Waveform circle icon
+                            dp.circle_stroke(ic, 7.0, egui::Stroke::new(1.8_f32, fg));
+                            dp.add(egui::Shape::line(
+                                vec![
+                                    ic + egui::vec2(-5.0, 1.0),
+                                    ic + egui::vec2(-2.0, -3.0),
+                                    ic + egui::vec2(1.5, 3.0),
+                                    ic + egui::vec2(5.0, -1.0),
+                                ],
+                                egui::Stroke::new(1.6_f32, fg),
+                            ));
                         }
                     }
-                    if ui.add(egui::Button::new(egui::RichText::new("PWR (F9)").size(11.0).color(theme::SEMANTIC_WARN)).fill(theme::BG_ELEVATED).rounding(8.0)).clicked() {
-                        let next = match snap.local_power_profile {
-                            PowerProfile::CompetitionMax => PowerProfile::Auto,
-                            PowerProfile::Auto => PowerProfile::Eco,
-                            PowerProfile::Eco => PowerProfile::CompetitionMax,
-                        };
-                        let _ = self.power_override_tx.send(next);
-                    }
+                }
 
-                    // Right: Pilot & Node Status
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (av_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                        let ap = ui.painter_at(av_rect);
-                        ap.circle_filled(av_rect.center(), 14.0, theme::BG_ELEVATED);
-                        ap.circle_stroke(av_rect.center(), 14.0, egui::Stroke::new(1.5_f32, theme::ACCENT_LIME));
-                        ap.text(av_rect.center(), egui::Align2::CENTER_CENTER, "P1", egui::FontId::monospace(10.5), theme::ACCENT_LIME);
-                        ui.add_space(6.0);
-                        let pwr_lbl = match snap.local_power_profile {
-                            PowerProfile::CompetitionMax => "COMP MAX",
-                            PowerProfile::Auto => "AUTO",
-                            PowerProfile::Eco => "ECO",
-                        };
-                        ui.colored_label(
-                            theme::TEXT_PRIMARY,
-                            egui::RichText::new(format!("ISDC-PILOT • {} • {:.0} FPS", pwr_lbl, self.fps_ema)).size(12.0),
-                        );
-                    });
-                });
+                // Right: Pilot label + rounded-square avatar badge
+                let av_rect = egui::Rect::from_center_size(egui::pos2(dock_rect.right() - 16.0, dock_rect.center().y), egui::vec2(28.0, 28.0));
+                dp.rect_filled(av_rect, 7.0, theme::BG_ELEVATED);
+                dp.rect_stroke(av_rect, 7.0, egui::Stroke::new(1.2_f32, theme::ACCENT_LIME));
+                dp.text(av_rect.center(), egui::Align2::CENTER_CENTER, "P1", egui::FontId::monospace(10.5), theme::ACCENT_LIME);
+                let pwr_lbl = match snap.local_power_profile {
+                    PowerProfile::CompetitionMax => "COMP MAX",
+                    PowerProfile::Auto => "AUTO",
+                    PowerProfile::Eco => "ECO",
+                };
+                dp.text(
+                    egui::pos2(av_rect.left() - 10.0, dock_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("ISDC-PILOT • {} • {:.0} FPS", pwr_lbl, self.fps_ema),
+                    egui::FontId::proportional(13.0),
+                    theme::TEXT_PRIMARY,
+                );
             });
 
         match self.active_tab {
@@ -671,7 +712,7 @@ impl eframe::App for GcsApp {
             ActiveTab::FlightHud => {
                 // 1:1 DroneDex Full-Bleed Rounded FPV HUD
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(8.0))
+                    .frame(egui::Frame::none().fill(theme::BG_DOCK).inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 12.0, bottom: 2.0 }))
                     .show(ctx, |ui| {
                         let vid_rect = ui.available_rect_before_wrap();
                         ui.allocate_rect(vid_rect, egui::Sense::hover());
@@ -756,42 +797,44 @@ impl eframe::App for GcsApp {
                                 cam2_frame: snap.cam2_frame.clone(),
                             },
                         ));
-                        p.rect_stroke(vid_rect, 18.0, egui::Stroke::new(1.5_f32, theme::BORDER_HAIRLINE));
+                        // 1:1 Rounded bezel mask on video corners
+                        p.rect_stroke(vid_rect, 22.0, egui::Stroke::new(3.0_f32, theme::BG_DOCK));
 
-                        // 1. LEFT VERTICAL ALTITUDE / AGL RULER (0..25 FT)
+                        // 1. LEFT VERTICAL ALTITUDE / AGL RULER (0..25 FT, exact 1:1 DroneDex alignment)
                         let ruler_top = vid_rect.top() + 56.0;
                         let ruler_bot = (vid_rect.bottom() - 56.0).max(ruler_top + 120.0);
-                        let ruler_x = vid_rect.left() + 54.0;
+                        let num_x = vid_rect.left() + 44.0;
+                        let tick_x = vid_rect.left() + 68.0;
+                        let agl_clamped = snap.telemetry.agl_ft.clamp(0.0, 25.0);
+                        let agl_y = ruler_bot - (agl_clamped / 25.0) * (ruler_bot - ruler_top);
                         for ft in 0..=25 {
                             let frac = ft as f32 / 25.0;
                             let y = ruler_bot - frac * (ruler_bot - ruler_top);
                             let major = ft % 5 == 0;
-                            let tick_w = if major { 16.0 } else { 8.0 };
+                            let tick_w = if major { 14.0 } else { 7.0 };
                             let col = if ft >= 25 {
                                 theme::SEMANTIC_CRIT
                             } else if ft >= 22 {
                                 theme::SEMANTIC_WARN
                             } else if major {
-                                egui::Color32::from_rgba_unmultiplied(245, 248, 252, 230)
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235)
                             } else {
-                                egui::Color32::from_rgba_unmultiplied(210, 218, 230, 140)
+                                egui::Color32::from_rgba_unmultiplied(240, 244, 250, 145)
                             };
                             p.line_segment(
-                                [egui::pos2(ruler_x, y), egui::pos2(ruler_x + tick_w, y)],
-                                egui::Stroke::new(if major { 1.6_f32 } else { 1.0_f32 }, col),
+                                [egui::pos2(tick_x, y), egui::pos2(tick_x + tick_w, y)],
+                                egui::Stroke::new(if major { 1.8_f32 } else { 1.1_f32 }, col),
                             );
-                            if major {
+                            if major && (y - agl_y).abs() > 18.0 {
                                 p.text(
-                                    egui::pos2(ruler_x - 8.0, y),
-                                    egui::Align2::RIGHT_CENTER,
+                                    egui::pos2(num_x, y),
+                                    egui::Align2::CENTER_CENTER,
                                     format!("{ft}"),
-                                    egui::FontId::monospace(11.0),
+                                    egui::FontId::proportional(12.0),
                                     col,
                                 );
                             }
                         }
-                        let agl_clamped = snap.telemetry.agl_ft.clamp(0.0, 25.0);
-                        let agl_y = ruler_bot - (agl_clamped / 25.0) * (ruler_bot - ruler_top);
                         let agl_pill_col = if snap.telemetry.agl_ft >= 25.0 {
                             theme::SEMANTIC_CRIT
                         } else if snap.telemetry.agl_ft >= 22.0 {
@@ -799,86 +842,82 @@ impl eframe::App for GcsApp {
                         } else {
                             theme::ACCENT_LIME
                         };
-                        let agl_pill = egui::Rect::from_center_size(egui::pos2(ruler_x - 20.0, agl_y), egui::vec2(48.0, 26.0));
+                        let agl_pill = egui::Rect::from_center_size(egui::pos2(num_x, agl_y), egui::vec2(48.0, 26.0));
                         p.rect_filled(agl_pill, 7.0, agl_pill_col);
                         p.text(
                             agl_pill.center(),
                             egui::Align2::CENTER_CENTER,
                             format!("{:.1}", snap.telemetry.agl_ft),
-                            egui::FontId::monospace(12.5),
+                            egui::FontId::proportional(13.0),
                             theme::BG_DOCK,
                         );
                         p.add(egui::Shape::convex_polygon(
                             vec![
-                                egui::pos2(ruler_x + 8.0, agl_y),
-                                egui::pos2(ruler_x + 15.0, agl_y - 5.0),
-                                egui::pos2(ruler_x + 15.0, agl_y + 5.0),
+                                egui::pos2(tick_x + 20.0, agl_y),
+                                egui::pos2(tick_x + 27.0, agl_y - 5.0),
+                                egui::pos2(tick_x + 27.0, agl_y + 5.0),
                             ],
                             agl_pill_col,
                             egui::Stroke::NONE,
                         ));
 
-                        // 2. TOP-RIGHT FLOATING BATTERY & DRONE STATUS PILL
-                        let top_pill = egui::Rect::from_min_size(
-                            egui::pos2(vid_rect.right() - 294.0, vid_rect.top() + 18.0),
-                            egui::vec2(276.0, 62.0),
-                        );
-                        p.rect_filled(top_pill, 16.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 195));
-                        p.rect_stroke(top_pill, 16.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)));
-                        p.text(
-                            top_pill.min + egui::vec2(16.0, 12.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("ISDC-2027 • N={} • {}Hz", snap.nodes.len(), snap.panel_hz),
-                            egui::FontId::proportional(13.0),
-                            theme::TEXT_PRIMARY,
-                        );
+                        // 2. AR CURVED FLIGHT PATH + WAYPOINT PINS (exact 1:1 DroneDex overlay)
+                        let p0 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.21, vid_rect.top() + vid_rect.height() * 0.30);
+                        let p1 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.57, vid_rect.top() + vid_rect.height() * 0.17);
+                        let mut path_pts = Vec::with_capacity(28);
+                        for i in 0..=27 {
+                            let t = i as f32 / 27.0;
+                            let x = p0.x + (p1.x - p0.x) * t;
+                            let base_y = p0.y + (p1.y - p0.y) * t;
+                            let wave = (t * std::f32::consts::PI * 3.0).sin() * 14.0 * (1.0 - t * 0.6);
+                            path_pts.push(egui::pos2(x, base_y + wave));
+                        }
+                        p.add(egui::Shape::line(path_pts, egui::Stroke::new(3.0_f32, theme::ACCENT_LIME)));
+                        for (pin_pos, lbl) in [(p0, "P1"), (p1, "Z1")] {
+                            p.circle_filled(pin_pos, 5.0, theme::BG_DOCK);
+                            p.circle_stroke(pin_pos, 5.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
+                            let card = egui::Rect::from_center_size(pin_pos + egui::vec2(0.0, -32.0), egui::vec2(38.0, 38.0));
+                            p.rect_filled(card, 9.0, theme::BG_PANEL);
+                            p.rect_stroke(card, 9.0, egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
+                            p.text(card.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(13.0), theme::ACCENT_LIME);
+                        }
+
+                        // 3. TOP-RIGHT TRANSPARENT BATTERY & DRONE RING WIDGET (no dark card box)
+                        let ring_c = egui::pos2(vid_rect.right() - 56.0, vid_rect.top() + 50.0);
                         let bat_pct = snap.telemetry.battery_remaining_pct.min(100);
-                        let hover_s = predict_hover_seconds_remaining(&snap.telemetry, 0.018, 5200.0);
+                        let lora_col = if snap.lora.link_healthy { theme::ACCENT_LIME } else { theme::SEMANTIC_CRIT };
                         p.text(
-                            top_pill.min + egui::vec2(16.0, 34.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("{bat_pct}%"),
-                            egui::FontId::monospace(11.5),
-                            theme::TEXT_PRIMARY,
+                            egui::pos2(ring_c.x - 36.0, ring_c.y - 14.0),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("ISDC-2027 • N={}", snap.nodes.len()),
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::WHITE,
                         );
-                        let bar_rect = egui::Rect::from_min_size(top_pill.min + egui::vec2(52.0, 35.0), egui::vec2(124.0, 14.0));
-                        p.rect_filled(bar_rect, 5.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-                        let fill_w = (bar_rect.width() * (bat_pct as f32 / 100.0)).max(6.0);
+                        let pct_pill = egui::Rect::from_min_size(egui::pos2(ring_c.x - 166.0, ring_c.y - 1.0), egui::vec2(142.0, 20.0));
+                        p.rect_filled(pct_pill, 6.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 150));
+                        p.text(
+                            pct_pill.min + egui::vec2(8.0, 10.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{bat_pct}%"),
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::WHITE,
+                        );
+                        let bar_bg = egui::Rect::from_min_size(pct_pill.min + egui::vec2(38.0, 3.0), egui::vec2(96.0, 14.0));
+                        let fill_w = (bar_bg.width() * (bat_pct as f32 / 100.0)).max(6.0);
                         p.rect_filled(
-                            egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
-                            5.0,
+                            egui::Rect::from_min_size(bar_bg.min, egui::vec2(fill_w, bar_bg.height())),
+                            4.0,
                             if bat_pct <= 20 { theme::SEMANTIC_CRIT } else { theme::ACCENT_LIME },
                         );
-                        p.text(
-                            bar_rect.center() + egui::vec2(0.0, 0.5),
-                            egui::Align2::CENTER_CENTER,
-                            format!("{:.0}s", hover_s),
-                            egui::FontId::monospace(9.5),
-                            theme::BG_DOCK,
-                        );
+                        p.circle_stroke(ring_c, 24.0, egui::Stroke::new(3.5_f32, lora_col));
+                        // Miniature drone silhouette inside ring
+                        p.line_segment([ring_c + egui::vec2(-12.0, -8.0), ring_c + egui::vec2(12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
+                        p.line_segment([ring_c + egui::vec2(12.0, -8.0), ring_c + egui::vec2(-12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
+                        p.circle_filled(ring_c, 4.5, egui::Color32::WHITE);
 
-                        let ring_c = egui::pos2(top_pill.right() - 34.0, top_pill.center().y);
-                        let lora_col = if snap.lora.link_healthy { theme::ACCENT_LIME } else { theme::SEMANTIC_CRIT };
-                        p.circle_filled(ring_c, 22.0, theme::BG_ELEVATED);
-                        draw_arc(p, ring_c, 22.0, -90.0, -90.0 + 360.0 * (bat_pct as f32 / 100.0), egui::Stroke::new(3.0_f32, lora_col));
-                        p.text(
-                            ring_c + egui::vec2(0.0, -5.0),
-                            egui::Align2::CENTER_CENTER,
-                            if snap.lora.link_healthy { "LORA" } else { "TRIG" },
-                            egui::FontId::monospace(8.5),
-                            lora_col,
-                        );
-                        p.text(
-                            ring_c + egui::vec2(0.0, 6.0),
-                            egui::Align2::CENTER_CENTER,
-                            format!("{}", snap.lora.rssi_dbm),
-                            egui::FontId::monospace(9.0),
-                            theme::TEXT_PRIMARY,
-                        );
-
-                        // 3. BOTTOM-CENTER FLOATING DIAMOND MINI-MAP / COMPASS (N / E / S / W)
+                        // 4. BOTTOM-CENTER FLOATING DIAMOND MINI-MAP / COMPASS (N / E / S / W)
                         let dc = egui::pos2(vid_rect.center().x, vid_rect.bottom() - 88.0);
-                        let r_d = 54.0_f32;
+                        let r_d = 56.0_f32;
                         let diamond = vec![
                             dc + egui::vec2(0.0, -r_d),
                             dc + egui::vec2(r_d, 0.0),
@@ -887,74 +926,56 @@ impl eframe::App for GcsApp {
                         ];
                         p.add(egui::Shape::convex_polygon(
                             diamond,
-                            egui::Color32::from_rgba_unmultiplied(228, 236, 248, 225),
-                            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                            egui::Color32::from_rgba_unmultiplied(232, 240, 250, 235),
+                            egui::Stroke::new(2.5_f32, egui::Color32::WHITE),
                         ));
-                        p.circle_stroke(dc, 28.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(70, 95, 130, 110)));
-                        p.line_segment([dc + egui::vec2(-22.0, 0.0), dc + egui::vec2(22.0, 0.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(70, 95, 130, 90)));
-                        p.line_segment([dc + egui::vec2(0.0, -22.0), dc + egui::vec2(0.0, 22.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(70, 95, 130, 90)));
+                        p.circle_stroke(dc, 28.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 90)));
+                        p.line_segment([dc + egui::vec2(-24.0, 0.0), dc + egui::vec2(24.0, 0.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 80)));
+                        p.line_segment([dc + egui::vec2(0.0, -24.0), dc + egui::vec2(0.0, 24.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 80)));
 
-                        // Rotated Drone Icon inside Diamond
+                        // Top-down Quadcopter Icon rotated by yaw
                         let yaw = snap.telemetry.yaw_rad;
                         let rot = |v: egui::Vec2| -> egui::Pos2 {
                             dc + egui::vec2(v.x * yaw.cos() - v.y * yaw.sin(), v.x * yaw.sin() + v.y * yaw.cos())
                         };
-                        p.add(egui::Shape::convex_polygon(
-                            vec![
-                                rot(egui::vec2(0.0, -14.0)),
-                                rot(egui::vec2(10.0, 10.0)),
-                                rot(egui::vec2(0.0, 5.0)),
-                                rot(egui::vec2(-10.0, 10.0)),
-                            ],
-                            theme::BG_DOCK,
-                            egui::Stroke::new(1.5_f32, theme::ACCENT_LIME),
-                        ));
+                        for (ax, ay) in [(-14.0, -14.0), (14.0, -14.0), (14.0, 14.0), (-14.0, 14.0)] {
+                            let motor = rot(egui::vec2(ax, ay));
+                            p.line_segment([dc, motor], egui::Stroke::new(2.5_f32, theme::BG_DOCK));
+                            p.circle_stroke(motor, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(80, 95, 115)));
+                        }
+                        p.rect_filled(egui::Rect::from_center_size(dc, egui::vec2(8.0, 16.0)), 3.0, theme::BG_DOCK);
                         for (lbl, off) in [
                             ("N", egui::vec2(0.0, -r_d - 14.0)),
                             ("E", egui::vec2(r_d + 14.0, 0.0)),
                             ("S", egui::vec2(0.0, r_d + 14.0)),
                             ("W", egui::vec2(-r_d - 14.0, 0.0)),
                         ] {
-                            p.text(dc + off, egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                            p.text(dc + off, egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(15.0), egui::Color32::WHITE);
                         }
 
-                        // 4. BOTTOM-RIGHT CIRCULAR SPEEDOMETER ARC GAUGE
+                        // 5. BOTTOM-RIGHT TRANSPARENT CIRCULAR SPEEDOMETER ARC GAUGE (no dark backing circle)
                         let sc = egui::pos2(vid_rect.right() - 102.0, vid_rect.bottom() - 88.0);
                         let sr = 56.0_f32;
-                        p.circle_filled(sc, sr, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 130));
-                        draw_arc(p, sc, sr - 4.0, 135.0, 405.0, egui::Stroke::new(3.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
+                        draw_arc(p, sc, sr, 135.0, 405.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 180)));
                         let speed_kmh = (snap.telemetry.vx_mps * snap.telemetry.vx_mps + snap.telemetry.vy_mps * snap.telemetry.vy_mps).sqrt() * 3.6;
                         let spd_frac = (speed_kmh / 100.0).clamp(0.0, 1.0);
                         if spd_frac > 0.01 {
-                            draw_arc(p, sc, sr - 4.0, 135.0, 135.0 + 270.0 * spd_frac, egui::Stroke::new(5.0_f32, theme::ACCENT_LIME));
+                            draw_arc(p, sc, sr - 6.0, 135.0, 135.0 + 270.0 * spd_frac, egui::Stroke::new(6.0_f32, theme::ACCENT_LIME));
                         }
-                        p.text(sc + egui::vec2(-46.0, 46.0), egui::Align2::CENTER_CENTER, "0", egui::FontId::monospace(10.0), theme::TEXT_PRIMARY);
-                        p.text(sc + egui::vec2(0.0, -sr - 10.0), egui::Align2::CENTER_CENTER, "50", egui::FontId::monospace(10.0), theme::TEXT_PRIMARY);
-                        p.text(sc + egui::vec2(48.0, 46.0), egui::Align2::CENTER_CENTER, "100", egui::FontId::monospace(10.0), theme::TEXT_PRIMARY);
-                        p.text(sc + egui::vec2(0.0, -6.0), egui::Align2::CENTER_CENTER, format!("{speed_kmh:.0}"), egui::FontId::proportional(30.0), egui::Color32::WHITE);
-                        p.text(sc + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, "KM/H", egui::FontId::monospace(10.0), theme::TEXT_PRIMARY);
+                        p.text(sc + egui::vec2(-46.0, 46.0), egui::Align2::CENTER_CENTER, "0", egui::FontId::proportional(10.5), egui::Color32::WHITE);
+                        p.text(sc + egui::vec2(0.0, -sr - 10.0), egui::Align2::CENTER_CENTER, "50", egui::FontId::proportional(10.5), egui::Color32::WHITE);
+                        p.text(sc + egui::vec2(48.0, 46.0), egui::Align2::CENTER_CENTER, "100", egui::FontId::proportional(10.5), egui::Color32::WHITE);
+                        p.text(sc + egui::vec2(0.0, -4.0), egui::Align2::CENTER_CENTER, format!("{speed_kmh:.0}"), egui::FontId::proportional(34.0), egui::Color32::WHITE);
+                        p.text(sc + egui::vec2(0.0, 20.0), egui::Align2::CENTER_CENTER, "KM/H", egui::FontId::proportional(10.0), egui::Color32::WHITE);
 
-                        // 5. CAMERA PILLS, 4x LOUPE LABEL & YELLOW CORNER-BRACKET DETECTIONS
-                        draw_pill_label(p, egui::pos2(vid_rect.left() + 92.0, vid_rect.top() + 18.0), &format!("CAM 1: {}", snap.cam1_label), theme::SEMANTIC_MESH);
-                        if self.layout_mode == CameraLayoutMode::Pip && snap.cam2_frame.is_some() {
-                            draw_pill_label(
-                                p,
-                                egui::pos2(vid_rect.left() + (self.pip_pos_norm[0] + 0.005) * vid_rect.width(), vid_rect.top() + (self.pip_pos_norm[1] + 0.008) * vid_rect.height()),
-                                &format!("CAM 2: {}", snap.cam2_label),
-                                theme::SEMANTIC_MESH,
-                            );
-                        }
-                        if self.show_loupe && snap.cam1_frame.is_some() && self.layout_mode != CameraLayoutMode::Focus70_30 {
-                            draw_pill_label(p, egui::pos2(vid_rect.right() - 294.0, vid_rect.top() + 88.0), &format!("{:.1}x LOUPE", self.vision_cfg.loupe_zoom), theme::SEMANTIC_MESH);
-                        }
-
+                        // Yellow Corner-Bracket Detections (from live detector)
                         for b in &snap.detections.boxes {
                             let x0 = vid_rect.left() + b.bbox_norm[0] * vid_rect.width();
                             let y0 = vid_rect.top() + b.bbox_norm[1] * vid_rect.height();
                             let x1 = vid_rect.left() + b.bbox_norm[2] * vid_rect.width();
                             let y1 = vid_rect.top() + b.bbox_norm[3] * vid_rect.height();
                             let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
-                            let st = egui::Stroke::new(2.0_f32, theme::SEMANTIC_TARGET);
+                            let st = egui::Stroke::new(2.0_f32, theme::ACCENT_LIME);
                             p.line_segment([egui::pos2(x0, y0), egui::pos2(x0 + c_len, y0)], st);
                             p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y0 + c_len)], st);
                             p.line_segment([egui::pos2(x1, y0), egui::pos2(x1 - c_len, y0)], st);
@@ -963,7 +984,7 @@ impl eframe::App for GcsApp {
                             p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
-                            draw_pill_label(p, egui::pos2(x0, (y0 - 20.0).max(vid_rect.top() + 44.0)), &format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0), theme::SEMANTIC_TARGET);
+                            draw_pill_label(p, egui::pos2(x0, (y0 - 20.0).max(vid_rect.top() + 24.0)), &format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0), theme::ACCENT_LIME);
                         }
                     });
             }
