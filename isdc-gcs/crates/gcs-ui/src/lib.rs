@@ -91,6 +91,7 @@ struct HudShaderUniforms {
     reticle_dy_norm: f32,
     rcas_sharpness: f32,
     loupe_roi: [f32; 4],
+    pip_rect: [f32; 4],
     show_loupe: f32,
     alert_level: f32,
     has_cam1: f32,
@@ -99,6 +100,8 @@ struct HudShaderUniforms {
     upscaler_mode: f32,
     _pad1: f32,
     _pad2: f32,
+    _pad3: f32,
+    _pad4: f32,
 }
 
 struct HudShaderResources {
@@ -302,6 +305,8 @@ pub struct GcsApp {
     layout_mode: CameraLayoutMode,
     swapped_cams: bool,
     show_loupe: bool,
+    pip_pos_norm: [f32; 2],
+    pip_size_norm: [f32; 2],
     fps_ema: f32,
     agl_history: VecDeque<f32>,
     motor_test_pct: [f32; 4],
@@ -338,6 +343,8 @@ impl GcsApp {
             layout_mode: CameraLayoutMode::Pip,
             swapped_cams: false,
             show_loupe: true,
+            pip_pos_norm: [0.018, 0.69],
+            pip_size_norm: [0.26, 0.28],
             fps_ema: 60.0,
             agl_history: VecDeque::with_capacity(120),
             motor_test_pct: [0.0; 4],
@@ -636,6 +643,42 @@ impl eframe::App for GcsApp {
                         } else {
                             0.0
                         };
+                        let pip_rect_norm = [
+                            self.pip_pos_norm[0],
+                            self.pip_pos_norm[1],
+                            (self.pip_pos_norm[0] + self.pip_size_norm[0]).min(0.99),
+                            (self.pip_pos_norm[1] + self.pip_size_norm[1]).min(0.99),
+                        ];
+
+                        // Interactive Google Meet-style Drag + Scroll-Resize on Secondary PiP
+                        if self.layout_mode == CameraLayoutMode::Pip && snap.cam2_frame.is_some() {
+                            let pip_screen = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + pip_rect_norm[0] * rect.width(), rect.top() + pip_rect_norm[1] * rect.height()),
+                                egui::pos2(rect.left() + pip_rect_norm[2] * rect.width(), rect.top() + pip_rect_norm[3] * rect.height()),
+                            );
+                            let resp = ui.interact(pip_screen, ui.id().with("pip_drag"), egui::Sense::click_and_drag());
+                            if resp.dragged() {
+                                let d = resp.drag_delta();
+                                self.pip_pos_norm[0] = (self.pip_pos_norm[0] + d.x / rect.width().max(1.0)).clamp(0.01, 0.99 - self.pip_size_norm[0]);
+                                self.pip_pos_norm[1] = (self.pip_pos_norm[1] + d.y / rect.height().max(1.0)).clamp(0.01, 0.99 - self.pip_size_norm[1]);
+                            }
+                            if resp.double_clicked() {
+                                self.swapped_cams = !self.swapped_cams;
+                                let _ = self.cam_swap_tx.send(self.swapped_cams);
+                            }
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                                if scroll_y.abs() > 0.1 {
+                                    let scale_delta = scroll_y * 0.0004;
+                                    self.pip_size_norm[0] = (self.pip_size_norm[0] + scale_delta).clamp(0.15, 0.45);
+                                    self.pip_size_norm[1] = (self.pip_size_norm[0] * 1.08).clamp(0.16, 0.48);
+                                    self.pip_pos_norm[0] = self.pip_pos_norm[0].clamp(0.01, 0.99 - self.pip_size_norm[0]);
+                                    self.pip_pos_norm[1] = self.pip_pos_norm[1].clamp(0.01, 0.99 - self.pip_size_norm[1]);
+                                }
+                            }
+                        }
+
                         let uniforms = HudShaderUniforms {
                             time_sec: self.start_time.elapsed().as_secs_f32(),
                             width: rect.width(),
@@ -646,6 +689,7 @@ impl eframe::App for GcsApp {
                             reticle_dy_norm: ry_norm,
                             rcas_sharpness: self.vision_cfg.rcas_sharpness,
                             loupe_roi,
+                            pip_rect: pip_rect_norm,
                             show_loupe: if self.show_loupe && snap.cam1_frame.is_some() { 1.0 } else { 0.0 },
                             alert_level,
                             has_cam1: if snap.cam1_frame.is_some() { 1.0 } else { 0.0 },
@@ -654,6 +698,8 @@ impl eframe::App for GcsApp {
                             upscaler_mode: self.upscaler_mode.as_f32(),
                             _pad1: 0.0,
                             _pad2: 0.0,
+                            _pad3: 0.0,
+                            _pad4: 0.0,
                         };
 
                         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
@@ -673,8 +719,11 @@ impl eframe::App for GcsApp {
                         if self.layout_mode == CameraLayoutMode::Pip && snap.cam2_frame.is_some() {
                             draw_pill_label(
                                 ui.painter(),
-                                egui::pos2(rect.left() + rect.width() * 0.022, rect.top() + rect.height() * 0.695),
-                                &format!("CAM 2: {}", snap.cam2_label),
+                                egui::pos2(
+                                    rect.left() + (self.pip_pos_norm[0] + 0.005) * rect.width(),
+                                    rect.top() + (self.pip_pos_norm[1] + 0.008) * rect.height(),
+                                ),
+                                &format!("CAM 2: {} (Drag / 2xClick Swap)", snap.cam2_label),
                                 theme::SEMANTIC_TARGET,
                             );
                         } else if self.layout_mode == CameraLayoutMode::Split {

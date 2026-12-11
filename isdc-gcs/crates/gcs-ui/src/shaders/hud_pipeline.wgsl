@@ -10,6 +10,7 @@ struct HudUniforms {
     reticle_dy_norm: f32,
     rcas_sharpness: f32,
     loupe_roi: vec4<f32>, // [x0, y0, x1, y1]
+    pip_rect: vec4<f32>,  // [x0, y0, x1, y1] normalized Google Meet-style draggable PiP
     show_loupe: f32,
     alert_level: f32,     // 0 = safe, 1 = amber, 2 = red critical
     has_cam1: f32,
@@ -18,6 +19,8 @@ struct HudUniforms {
     upscaler_mode: f32,   // 0 = Linear, 1 = RCAS, 2 = FSR-EASU + RCAS
     _pad1: f32,
     _pad2: f32,
+    _pad3: f32,
+    _pad4: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: HudUniforms;
@@ -126,12 +129,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         col = sample_cam1(uv, aspect, u.rcas_sharpness);
+        // Secondary Camera PiP (Google Meet-style draggable/resizable rect)
         if (u.layout_mode < 0.5 && u.has_cam2 > 0.5) {
-            let pip_min = vec2<f32>(0.018, 0.69);
-            let pip_max = vec2<f32>(0.278, 0.97);
+            let pip_min = u.pip_rect.xy;
+            let pip_max = u.pip_rect.zw;
             if (all(uv >= pip_min) && all(uv <= pip_max)) {
-                let local_uv = (uv - pip_min) / (pip_max - pip_min);
-                let pip_aspect = aspect * ((pip_max.x - pip_min.x) / (pip_max.y - pip_min.y));
+                let local_uv = (uv - pip_min) / max(pip_max - pip_min, vec2<f32>(0.01));
+                let pip_aspect = aspect * ((pip_max.x - pip_min.x) / max(pip_max.y - pip_min.y, 0.01));
                 col = sample_cam2(local_uv, pip_aspect, u.rcas_sharpness);
                 let border = min(min(uv.x - pip_min.x, pip_max.x - uv.x), min(uv.y - pip_min.y, pip_max.y - uv.y));
                 if (border < 0.0022) {
