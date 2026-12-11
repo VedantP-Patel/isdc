@@ -1,0 +1,10 @@
+[package]
+name = "gcs-mesh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gcs-protocol = { path = "../gcs-protocol" }
+socket2.workspace = true
+if-addrs.workspace = true
+anyhow.workspace = true

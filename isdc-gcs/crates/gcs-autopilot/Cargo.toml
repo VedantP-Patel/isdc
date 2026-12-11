@@ -1,0 +1,9 @@
+[package]
+name = "gcs-autopilot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gcs-protocol = { path = "../gcs-protocol" }
+serde.workspace = true
+thiserror.workspace = true

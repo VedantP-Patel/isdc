@@ -95,6 +95,7 @@ For **ROS 2 + Gazebo 3D simulation (`sim_ros2/`)** commands and a plain-language
 ## 4. Documentation Index
 
 - [Architecture & Isolation](docs/architecture.md)
+- [Elastic N>=1 Peer Mesh GCS Architecture](docs/gcs_mesh_architecture.md)
 - [Simulation, Gazebo & Multi-Language Code Guide](docs/simulation_and_gazebo_guide.md)
 - [ROS 2 & Gazebo Workspace README](sim_ros2/README.md)
 - [Requirements Specification (ISDC 2027 Aligned)](docs/requirements.md)

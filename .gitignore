@@ -31,3 +31,9 @@ sim_ros2/log/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Rust / isdc-gcs build artifacts
+isdc-gcs/target/
+isdc-gcs/edge-rpi/target/
+*.pdb
+firmware/**/.pio/

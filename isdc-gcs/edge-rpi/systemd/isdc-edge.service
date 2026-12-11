@@ -1,0 +1,15 @@
+[Unit]
+Description=ISDC 2027 Hardware-Adaptive Edge Vision Daemon (RPi 4B/5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+ExecStart=/usr/local/bin/edge-rpi
+Restart=always
+RestartSec=2
+WatchdogSec=10
+
+[Install]
+WantedBy=multi-user.target
