@@ -3,6 +3,7 @@
 use egui::{Color32, Rounding, Stroke, Style, Visuals};
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(13, 14, 16);      // #0D0E10 outer shell
+pub const BG_DOCK: Color32 = Color32::from_rgb(11, 13, 17);        // #0B0D11 bottom navigation dock
 pub const BG_RAIL: Color32 = Color32::from_rgb(18, 20, 23);        // #121417 left icon rail
 pub const BG_PANEL: Color32 = Color32::from_rgb(22, 24, 28);       // #16181C bento cards
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(32, 35, 41);    // #202329 pills & controls
@@ -11,6 +12,7 @@ pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(42, 46, 54);// #2A2E36 su
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(132, 140, 154);
 
+pub const ACCENT_LIME: Color32 = Color32::from_rgb(217, 249, 77);  // #D9F94D DroneDex lime-yellow
 pub const SEMANTIC_SAFE: Color32 = Color32::from_rgb(34, 197, 94);    // #22C55E
 pub const SEMANTIC_WARN: Color32 = Color32::from_rgb(234, 179, 8);    // #EAB308 yellow/amber accent
 pub const SEMANTIC_CRIT: Color32 = Color32::from_rgb(239, 68, 68);    // #EF4444
