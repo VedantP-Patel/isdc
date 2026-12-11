@@ -14,6 +14,7 @@ use gcs_protocol::{
 use gcs_scheduler::{AssignmentTable, MeshTopologyRole};
 use gcs_vision::phone_bridge::LiveFrame;
 use gcs_vision::{compute_loupe_roi, VisionPipelineConfig};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 use triple_buffer::Output;
@@ -42,6 +43,23 @@ impl CameraLayoutMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShaderUpscalerMode {
+    Linear,
+    RcasOnly,
+    FsrEasuRcas,
+}
+
+impl ShaderUpscalerMode {
+    pub fn as_f32(self) -> f32 {
+        match self {
+            ShaderUpscalerMode::Linear => 0.0,
+            ShaderUpscalerMode::RcasOnly => 1.0,
+            ShaderUpscalerMode::FsrEasuRcas => 2.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HudSnapshot {
     pub telemetry: NormalizedTelemetry,
@@ -57,6 +75,8 @@ pub struct HudSnapshot {
     pub cam2_label: String,
     pub cam1_frame: Option<Arc<LiveFrame>>,
     pub cam2_frame: Option<Arc<LiveFrame>>,
+    pub rc_channels: [u16; 8],
+    pub mavlink_packets: u64,
 }
 
 #[repr(C)]
@@ -76,7 +96,7 @@ struct HudShaderUniforms {
     has_cam1: f32,
     has_cam2: f32,
     layout_mode: f32,
-    _pad0: f32,
+    upscaler_mode: f32,
     _pad1: f32,
     _pad2: f32,
 }
@@ -245,8 +265,9 @@ impl HudShaderResources {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ActiveTab {
     FlightHud,
-    MissionAssistant,
+    MapAndMission,
     BenchAndLogs,
+    Settings,
 }
 
 pub struct GcsApp {
@@ -261,11 +282,16 @@ pub struct GcsApp {
     reticle_y_spring: SpringF32,
     mission: MissionAssistantState,
     vision_cfg: VisionPipelineConfig,
+    upscaler_mode: ShaderUpscalerMode,
+    output_dir: String,
+    mavlink_port: u16,
     active_tab: ActiveTab,
     layout_mode: CameraLayoutMode,
     swapped_cams: bool,
     show_loupe: bool,
     fps_ema: f32,
+    agl_history: VecDeque<f32>,
+    motor_test_pct: [f32; 4],
 }
 
 impl GcsApp {
@@ -292,13 +318,27 @@ impl GcsApp {
             reticle_y_spring: SpringF32::new(0.0),
             mission: MissionAssistantState::default(),
             vision_cfg: VisionPipelineConfig::default(),
+            upscaler_mode: ShaderUpscalerMode::FsrEasuRcas,
+            output_dir: "./isdc_recordings".to_string(),
+            mavlink_port: 14550,
             active_tab: ActiveTab::FlightHud,
             layout_mode: CameraLayoutMode::Pip,
             swapped_cams: false,
             show_loupe: true,
             fps_ema: 60.0,
+            agl_history: VecDeque::with_capacity(120),
+            motor_test_pct: [0.0; 4],
         }
     }
+}
+
+fn draw_pill_label(painter: &egui::Painter, pos: egui::Pos2, text: &str, text_col: egui::Color32) {
+    let font = egui::FontId::monospace(11.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, text_col);
+    let rect = egui::Rect::from_min_size(pos, galley.size() + egui::vec2(12.0, 6.0));
+    painter.rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(11, 15, 20, 215));
+    painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+    painter.galley(pos + egui::vec2(6.0, 3.0), galley, text_col);
 }
 
 impl eframe::App for GcsApp {
@@ -309,6 +349,11 @@ impl eframe::App for GcsApp {
         self.fps_ema = self.fps_ema * 0.90 + (1.0 / dt) * 0.10;
 
         let snap = self.rx.read().clone();
+        if self.agl_history.len() >= 120 {
+            self.agl_history.pop_front();
+        }
+        self.agl_history.push_back(snap.telemetry.agl_ft);
+
         let reduced_motion = snap.local_power_profile == PowerProfile::Eco;
 
         if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
@@ -357,7 +402,7 @@ impl eframe::App for GcsApp {
 
                     ui.colored_label(
                         theme::SEMANTIC_MESH,
-                        egui::RichText::new(format!("{} | {:.0} FPS", snap.assignments.local_role.label(), self.fps_ema)).monospace(),
+                        egui::RichText::new(format!("{} | {}Hz | {:.0} FPS", snap.assignments.local_role.label(), snap.panel_hz, self.fps_ema)).monospace(),
                     );
                     ui.separator();
 
@@ -385,68 +430,132 @@ impl eframe::App for GcsApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.selectable_value(&mut self.active_tab, ActiveTab::Settings, "Settings");
                         ui.selectable_value(&mut self.active_tab, ActiveTab::BenchAndLogs, "Bench & Logs");
-                        ui.selectable_value(&mut self.active_tab, ActiveTab::MissionAssistant, "Mission");
+                        ui.selectable_value(&mut self.active_tab, ActiveTab::MapAndMission, "Map & Mission");
                         ui.selectable_value(&mut self.active_tab, ActiveTab::FlightHud, "Flight HUD");
                     });
                 });
             });
 
         match self.active_tab {
-            ActiveTab::MissionAssistant => {
+            ActiveTab::Settings => {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.heading("ISDC 2027 Legal Mission Assistant (Read-Only)");
+                    ui.heading("Vision, Super-Resolution & Output Settings");
                     ui.add_space(8.0);
                     ui.group(|ui| {
-                        ui.strong("Science Mission — 3-Zone Atmospheric & 30cm AA-Battery Drop");
-                        ui.add_space(4.0);
+                        ui.strong("Active Upscaling & Sharpening Backends");
+                        ui.colored_label(theme::SEMANTIC_SAFE, "WGSL FSR-EASU + RCAS Shader: ACTIVE (Running on GPU)");
+                        ui.colored_label(theme::TEXT_MUTED, "NVIDIA Streamline DLSS / Reflex: Not installed (requires --features native-vision-sdk + SDK DLLs)");
+                        ui.colored_label(theme::TEXT_MUTED, "AMD FidelityFX FSR 3.1 SDK: Not installed (requires --features native-vision-sdk + SDK DLLs)");
+                    });
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.strong("Shader Pipeline Controls");
                         ui.horizontal(|ui| {
+                            ui.label("Upscaler Mode:");
+                            ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::Linear, "Linear (Off)");
+                            ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::RcasOnly, "WGSL RCAS");
+                            ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::FsrEasuRcas, "WGSL FSR-EASU + RCAS");
+                        });
+                        ui.add(egui::Slider::new(&mut self.vision_cfg.rcas_sharpness, 0.0..=1.0).text("RCAS Sharpness"));
+                        ui.add(egui::Slider::new(&mut self.vision_cfg.loupe_zoom, 2.0..=6.0).text("Target Loupe Zoom (x)"));
+                    });
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.strong("Recording Output & MAVLink Telemetry");
+                        ui.horizontal(|ui| {
+                            ui.label("Recording Output Folder:");
+                            ui.text_edit_singleline(&mut self.output_dir);
+                        });
+                        ui.monospace(format!("MAVLink v2 UDP Listener: 0.0.0.0:{} ({} packets rx)", self.mavlink_port, snap.mavlink_packets));
+                    });
+                });
+            }
+            ActiveTab::MapAndMission => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(2, |cols| {
+                        cols[0].heading("Tactical 2D GPS & 50m Survey Map");
+                        let (map_rect, _) = cols[0].allocate_exact_size(egui::vec2(cols[0].available_width(), 360.0), egui::Sense::hover());
+                        let p = cols[0].painter_at(map_rect);
+                        p.rect_filled(map_rect, 4.0, theme::BG_CANVAS);
+                        p.rect_stroke(map_rect, 4.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                        let c = map_rect.center();
+                        // 50m ISDC survey radius ring
+                        p.circle_stroke(c, 130.0, egui::Stroke::new(1.5_f32, theme::SEMANTIC_MESH));
+                        p.circle_stroke(c, 65.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                        p.circle_filled(c, 5.0, theme::SEMANTIC_SAFE);
+                        p.text(c + egui::vec2(8.0, -6.0), egui::Align2::LEFT_CENTER, "HOME / 50m SURVEY", egui::FontId::monospace(10.0), theme::SEMANTIC_MESH);
+
+                        cols[1].heading("ISDC 2027 Legal Mission Assistant");
+                        cols[1].group(|ui| {
+                            ui.strong("Science Mission — 3 Zones & 30cm Drop");
                             for z in 1..=3u8 {
                                 let count = self.mission.zone_samples[(z - 1) as usize];
-                                let col = if count >= 2 { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_WARN };
-                                ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let col = if count >= 2 { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_WARN };
                                     ui.colored_label(col, format!("Zone {z}: {count}/2 samples"));
-                                    if ui.button(format!("Bookmark Zone {z}")).clicked() {
+                                    if ui.button(format!("Bookmark Z{z}")).clicked() {
                                         self.mission.record_zone_sample(z);
                                     }
+                                });
+                            }
+                        });
+                        cols[1].add_space(6.0);
+                        cols[1].group(|ui| {
+                            ui.strong("Tech Mission — Solar Clean & 50m Vicinity");
+                            ui.horizontal(|ui| {
+                                if ui.button("Solar BEFORE").clicked() { self.mission.solar_before_captured = true; }
+                                if ui.button("Solar AFTER").clicked() { self.mission.solar_after_captured = true; }
+                                if ui.button("Log Object").clicked() { self.mission.vicinity_objects_logged += 1; }
+                            });
+                            ui.label(format!("Before: {} | After: {} | Objects: {}/5",
+                                self.mission.solar_before_captured, self.mission.solar_after_captured, self.mission.vicinity_objects_logged));
+                        });
+                    });
+                });
+            }
+            ActiveTab::BenchAndLogs => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("Mission Planner Bench, Phone Sensors & RC Monitor");
+                    ui.add_space(6.0);
+                    ui.columns(2, |cols| {
+                        cols[0].group(|ui| {
+                            ui.strong("Live Phone / Autopilot Sensors");
+                            let t = &snap.telemetry;
+                            ui.monospace(format!("Roll: {:+6.1} deg  Pitch: {:+6.1} deg  Yaw: {:+6.1} deg",
+                                t.roll_rad.to_degrees(), t.pitch_rad.to_degrees(), t.yaw_rad.to_degrees()));
+                            ui.monospace(format!("Vibe: {:.3} m/s^2  AGL: {:.1} ft  MAVLink Pkts: {}", t.vibration_peak, t.agl_ft, snap.mavlink_packets));
+                            ui.monospace(format!("GPS: {:.6}, {:.6}  Bat: {}%", t.gps_lat, t.gps_lon, t.battery_remaining_pct));
+                        });
+                        cols[1].group(|ui| {
+                            ui.strong("Live RC_CHANNELS (Ch1–Ch8 PWM)");
+                            for (i, &pwm) in snap.rc_channels.iter().enumerate() {
+                                let frac = ((pwm as f32 - 1000.0) / 1000.0).clamp(0.0, 1.0);
+                                ui.horizontal(|ui| {
+                                    ui.monospace(format!("CH{}: {pwm:4}", i + 1));
+                                    ui.add(egui::ProgressBar::new(frac).desired_width(160.0));
                                 });
                             }
                         });
                     });
                     ui.add_space(8.0);
                     ui.group(|ui| {
-                        ui.strong("Technology Mission — Solar Cleaning & 50m Vicinity Survey");
-                        ui.horizontal(|ui| {
-                            if ui.button("Capture Solar BEFORE").clicked() {
-                                self.mission.solar_before_captured = true;
-                            }
-                            if ui.button("Capture Solar AFTER").clicked() {
-                                self.mission.solar_after_captured = true;
-                            }
-                            if ui.button("Log Vicinity Object").clicked() {
-                                self.mission.vicinity_objects_logged += 1;
-                            }
+                        ui.strong("ESC Motor Spin-Test (Requires --bench-mode & IN865 LoRa ARMED_OK)");
+                        let enabled = snap.mode == OperatingMode::BenchAndPitStop;
+                        if !enabled {
+                            ui.colored_label(theme::SEMANTIC_WARN, "LOCKED in Competition Read-Only Mode. Restart with --bench-mode to unlock.");
+                        }
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                for m in 0..4 {
+                                    ui.add(egui::Slider::new(&mut self.motor_test_pct[m], 0.0..=25.0).text(format!("M{}", m + 1)));
+                                }
+                                if ui.button("STOP ALL").clicked() {
+                                    self.motor_test_pct = [0.0; 4];
+                                }
+                            });
                         });
-                        ui.label(format!(
-                            "Before: {} | After: {} | 50m Objects: {}/5",
-                            self.mission.solar_before_captured,
-                            self.mission.solar_after_captured,
-                            self.mission.vicinity_objects_logged
-                        ));
-                    });
-                });
-            }
-            ActiveTab::BenchAndLogs => {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.heading("Live Phone All-Sensors & Bench Diagnostics");
-                    ui.add_space(8.0);
-                    ui.group(|ui| {
-                        let t = &snap.telemetry;
-                        ui.monospace(format!("Roll: {:+6.1} deg   Pitch: {:+6.1} deg   Yaw: {:+6.1} deg",
-                            t.roll_rad.to_degrees(), t.pitch_rad.to_degrees(), t.yaw_rad.to_degrees()));
-                        ui.monospace(format!("Vibration Peak: {:.3} m/s^2   AGL: {:.1} ft", t.vibration_peak, t.agl_ft));
-                        ui.monospace(format!("GPS: {:.6}, {:.6}   Battery: {}%", t.gps_lat, t.gps_lon, t.battery_remaining_pct));
-                        ui.monospace(format!("AI Inference: {:.1} ms   Detections: {}", snap.detections.inference_ms, snap.detections.boxes.len()));
                     });
                 });
             }
@@ -454,19 +563,37 @@ impl eframe::App for GcsApp {
                 let show_sidebar = snap.assignments.local_role != MeshTopologyRole::PilotPrimary;
                 if show_sidebar {
                     egui::SidePanel::left("mesh_sidebar")
-                        .default_width(245.0)
+                        .default_width(250.0)
                         .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(10.0))
                         .show(ctx, |ui| {
-                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("ELASTIC MESH").strong().size(11.0));
-                            for n in &snap.nodes {
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.colored_label(theme::SEMANTIC_MESH, &n.hostname);
-                                        ui.label(n.gpu_tier.label());
-                                    });
-                                    ui.monospace(format!("{} | {}% Bat | {}Hz", n.power_profile.label(), n.battery_pct, n.panel_hz));
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("QUICK TELEMETRY").strong().size(11.0));
+                            let hover_s = predict_hover_seconds_remaining(&snap.telemetry, 0.018, 5200.0);
+                            ui.columns(2, |cols| {
+                                cols[0].group(|ui| {
+                                    ui.label("AGL");
+                                    ui.monospace(format!("{:.1} ft", snap.telemetry.agl_ft));
                                 });
-                            }
+                                cols[1].group(|ui| {
+                                    ui.label("GND SPD");
+                                    ui.monospace(format!("{:.1} m/s", snap.telemetry.vx_mps));
+                                });
+                                cols[0].group(|ui| {
+                                    ui.label("HOVER");
+                                    ui.monospace(format!("{:.0} s", hover_s));
+                                });
+                                cols[1].group(|ui| {
+                                    ui.label("VIBE");
+                                    ui.monospace(format!("{:.2}", snap.telemetry.vibration_peak));
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("PHONE / FC IMU").strong().size(11.0));
+                            ui.monospace(format!(
+                                "R:{:+.0}° P:{:+.0}° Y:{:+.0}°",
+                                snap.telemetry.roll_rad.to_degrees(),
+                                snap.telemetry.pitch_rad.to_degrees(),
+                                snap.telemetry.yaw_rad.to_degrees()
+                            ));
                             ui.add_space(6.0);
                             ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("LIVE DETECTIONS").strong().size(11.0));
                             ui.monospace(format!("{:.1} ms | {} targets", snap.detections.inference_ms, snap.detections.boxes.len()));
@@ -477,15 +604,10 @@ impl eframe::App for GcsApp {
                                 );
                             }
                             ui.add_space(6.0);
-                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("SCIENCE ZONES").strong().size(11.0));
-                            ui.horizontal(|ui| {
-                                for z in 1..=3u8 {
-                                    let c = self.mission.zone_samples[(z - 1) as usize];
-                                    if ui.button(format!("Z{z}:{c}")).clicked() {
-                                        self.mission.record_zone_sample(z);
-                                    }
-                                }
-                            });
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("ELASTIC MESH").strong().size(11.0));
+                            for n in &snap.nodes {
+                                ui.monospace(format!("{} | {} | {}Hz", n.hostname, n.power_profile.label(), snap.panel_hz));
+                            }
                         });
                 }
 
@@ -517,7 +639,7 @@ impl eframe::App for GcsApp {
                             has_cam1: if snap.cam1_frame.is_some() { 1.0 } else { 0.0 },
                             has_cam2: if snap.cam2_frame.is_some() { 1.0 } else { 0.0 },
                             layout_mode: self.layout_mode.as_f32(),
-                            _pad0: 0.0,
+                            upscaler_mode: self.upscaler_mode.as_f32(),
                             _pad1: 0.0,
                             _pad2: 0.0,
                         };
@@ -531,37 +653,31 @@ impl eframe::App for GcsApp {
                             },
                         ));
 
-                        // Camera badges
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 12.0, rect.top() + 10.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("CAM 1: {}", snap.cam1_label),
-                            egui::FontId::monospace(11.0),
-                            theme::SEMANTIC_MESH,
-                        );
+                        // High-Contrast Pill Backdrops
+                        draw_pill_label(ui.painter(), egui::pos2(rect.left() + 12.0, rect.top() + 10.0), &format!("CAM 1: {}", snap.cam1_label), theme::SEMANTIC_MESH);
+                        let hdg_deg = snap.telemetry.yaw_rad.to_degrees().rem_euclid(360.0);
+                        draw_pill_label(ui.painter(), egui::pos2(rect.center().x - 36.0, rect.top() + 10.0), &format!("HDG {hdg_deg:03.0}°"), theme::TEXT_PRIMARY);
+
                         if self.layout_mode == CameraLayoutMode::Pip && snap.cam2_frame.is_some() {
-                            ui.painter().text(
+                            draw_pill_label(
+                                ui.painter(),
                                 egui::pos2(rect.left() + rect.width() * 0.022, rect.top() + rect.height() * 0.695),
-                                egui::Align2::LEFT_TOP,
-                                format!("CAM 2: {}", snap.cam2_label),
-                                egui::FontId::monospace(10.0),
+                                &format!("CAM 2: {}", snap.cam2_label),
                                 theme::SEMANTIC_TARGET,
                             );
                         } else if self.layout_mode == CameraLayoutMode::Split {
-                            ui.painter().text(
+                            draw_pill_label(
+                                ui.painter(),
                                 egui::pos2(rect.left() + rect.width() * 0.51, rect.top() + 10.0),
-                                egui::Align2::LEFT_TOP,
-                                format!("CAM 2: {}", snap.cam2_label),
-                                egui::FontId::monospace(11.0),
+                                &format!("CAM 2: {}", snap.cam2_label),
                                 theme::SEMANTIC_TARGET,
                             );
                         }
                         if self.show_loupe && snap.cam1_frame.is_some() {
-                            ui.painter().text(
+                            draw_pill_label(
+                                ui.painter(),
                                 egui::pos2(rect.left() + rect.width() * 0.765, rect.top() + rect.height() * 0.085),
-                                egui::Align2::LEFT_TOP,
-                                "4x TARGET LOUPE",
-                                egui::FontId::monospace(10.0),
+                                &format!("{:.1}x TARGET LOUPE", self.vision_cfg.loupe_zoom),
                                 theme::SEMANTIC_TARGET,
                             );
                         }
@@ -584,11 +700,10 @@ impl eframe::App for GcsApp {
                             p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
-                            p.text(
-                                egui::pos2(x0 + 2.0, (y0 - 15.0).max(rect.top() + 24.0)),
-                                egui::Align2::LEFT_TOP,
-                                format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0),
-                                egui::FontId::monospace(11.0),
+                            draw_pill_label(
+                                p,
+                                egui::pos2(x0, (y0 - 22.0).max(rect.top() + 34.0)),
+                                &format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0),
                                 theme::SEMANTIC_TARGET,
                             );
                         }
@@ -607,11 +722,11 @@ impl eframe::App for GcsApp {
                                         ui.colored_label(
                                             theme::TEXT_PRIMARY,
                                             egui::RichText::new(format!(
-                                                "BAT {}S {:.2}V ({:.0}s) | VIBE {:.2} | GPS {:.4},{:.4}",
+                                                "BAT {}S {:.2}V ({:.0}s) | MAV {} | GPS {:.4},{:.4}",
                                                 snap.telemetry.battery_cells,
                                                 snap.telemetry.battery_v,
                                                 hover_sec,
-                                                snap.telemetry.vibration_peak,
+                                                snap.mavlink_packets,
                                                 snap.telemetry.gps_lat,
                                                 snap.telemetry.gps_lon,
                                             ))
@@ -634,8 +749,11 @@ impl eframe::App for GcsApp {
             }
         }
 
-        // Pace UI at ~30-60 Hz instead of 100% GPU busy-spin
-        let interval_ms = if snap.local_power_profile == PowerProfile::Eco { 33 } else { 16 };
+        // Dynamic refresh pacing matching actual Windows display Hz (60 Hz / 144 Hz / 30 Hz Eco)
+        let interval_ms = match snap.local_power_profile {
+            PowerProfile::Eco => 33,
+            _ => (1000 / snap.panel_hz.max(30) as u64).max(6),
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
     }
 }

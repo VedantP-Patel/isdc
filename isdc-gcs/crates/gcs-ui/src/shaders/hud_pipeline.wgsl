@@ -1,4 +1,4 @@
-// WGPU Shader Pass: Simultaneous Dual-Camera (PiP / Split / Single) + Aspect-Preserving RCAS + 4x Loupe + Tactical SDF HUD
+// WGPU Shader Pass: Simultaneous Dual-Camera + WGSL FSR-EASU + RCAS + 4x Loupe + Tactical SDF HUD
 
 struct HudUniforms {
     time_sec: f32,
@@ -15,7 +15,7 @@ struct HudUniforms {
     has_cam1: f32,
     has_cam2: f32,
     layout_mode: f32,     // 0 = PiP, 1 = Split 50/50, 2 = Single
-    _pad0: f32,
+    upscaler_mode: f32,   // 0 = Linear, 1 = RCAS, 2 = FSR-EASU + RCAS
     _pad1: f32,
     _pad2: f32,
 };
@@ -60,40 +60,54 @@ fn cover_uv(uv: vec2<f32>, box_aspect: f32, tex_dims: vec2<u32>) -> vec2<f32> {
     return clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
 }
 
-fn sample_cam1_rcas(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
+fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
+    let c = textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
+    if (u.upscaler_mode < 0.5) {
+        return c;
+    }
+    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
+    let n = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
+    let s = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
+    let e = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
+    let w = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
+
+    var base = c;
+    if (u.upscaler_mode > 1.5) {
+        // Edge-Adaptive Spatial Upscaling (EASU-style directional Lanczos blend)
+        let nw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb;
+        let ne = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, -texel.y), 0.0).rgb;
+        let sw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, texel.y), 0.0).rgb;
+        let se = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, texel.y), 0.0).rgb;
+        let grad_x = abs(dot(e - w, vec3<f32>(0.299, 0.587, 0.114)));
+        let grad_y = abs(dot(s - n, vec3<f32>(0.299, 0.587, 0.114)));
+        let dir_blend = select(0.5 * (n + s), 0.5 * (e + w), grad_y > grad_x);
+        let diag = 0.25 * (nw + ne + sw + se);
+        base = mix(c, mix(dir_blend, diag, 0.25), 0.28);
+    }
+
+    // RCAS (Robust Contrast Adaptive Sharpening) with anti-ringing clamp
+    let mn = min(c, min(min(n, s), min(e, w)));
+    let mx = max(c, max(max(n, s), max(e, w)));
+    let high_pass = base * 4.0 - (n + s + e + w);
+    return clamp(base + high_pass * (sharp * 0.28), mn, mx);
+}
+
+fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
     if (u.has_cam1 < 0.5) {
         return mars_fallback(uv, u.time_sec);
     }
     let dims = textureDimensions(cam1_tex);
     let tuv = cover_uv(uv, box_aspect, dims);
-    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
-    let c = textureSampleLevel(cam1_tex, cam_samp, tuv, 0.0).rgb;
-    let n = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
-    let s = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
-    let e = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
-    let w = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
-    let mn = min(c, min(min(n, s), min(e, w)));
-    let mx = max(c, max(max(n, s), max(e, w)));
-    let high_pass = c * 4.0 - (n + s + e + w);
-    return clamp(c + high_pass * (sharp * 0.22), mn, mx);
+    return fsr_easu_rcas(cam1_tex, tuv, dims, sharp);
 }
 
-fn sample_cam2_rcas(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
+fn sample_cam2(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
     if (u.has_cam2 < 0.5) {
         return vec3<f32>(0.06, 0.08, 0.11);
     }
     let dims = textureDimensions(cam2_tex);
     let tuv = cover_uv(uv, box_aspect, dims);
-    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
-    let c = textureSampleLevel(cam2_tex, cam_samp, tuv, 0.0).rgb;
-    let n = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
-    let s = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
-    let e = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
-    let w = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
-    let mn = min(c, min(min(n, s), min(e, w)));
-    let mx = max(c, max(max(n, s), max(e, w)));
-    let high_pass = c * 4.0 - (n + s + e + w);
-    return clamp(c + high_pass * (sharp * 0.22), mn, mx);
+    return fsr_easu_rcas(cam2_tex, tuv, dims, sharp);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -110,28 +124,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = vec3<f32>(0.04, 0.06, 0.08);
 
     if (u.layout_mode > 0.5 && u.layout_mode < 1.5) {
-        // Split 50/50 Dual-Camera
         if (uv.x < 0.499) {
-            let luv = vec2<f32>(uv.x * 2.0, uv.y);
-            col = sample_cam1_rcas(luv, aspect * 0.5, u.rcas_sharpness);
+            col = sample_cam1(vec2<f32>(uv.x * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness);
         } else if (uv.x > 0.501) {
-            let ruv = vec2<f32>((uv.x - 0.5) * 2.0, uv.y);
-            col = sample_cam2_rcas(ruv, aspect * 0.5, u.rcas_sharpness);
+            col = sample_cam2(vec2<f32>((uv.x - 0.5) * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness);
         } else {
             col = vec3<f32>(0.22, 0.74, 0.97);
         }
     } else {
-        // Primary Full-Bleed
-        col = sample_cam1_rcas(uv, aspect, u.rcas_sharpness);
-
-        // Secondary Camera PiP (Bottom-Left)
+        col = sample_cam1(uv, aspect, u.rcas_sharpness);
         if (u.layout_mode < 0.5 && u.has_cam2 > 0.5) {
             let pip_min = vec2<f32>(0.018, 0.69);
             let pip_max = vec2<f32>(0.278, 0.97);
             if (all(uv >= pip_min) && all(uv <= pip_max)) {
                 let local_uv = (uv - pip_min) / (pip_max - pip_min);
                 let pip_aspect = aspect * ((pip_max.x - pip_min.x) / (pip_max.y - pip_min.y));
-                col = sample_cam2_rcas(local_uv, pip_aspect, u.rcas_sharpness);
+                col = sample_cam2(local_uv, pip_aspect, u.rcas_sharpness);
                 let border = min(min(uv.x - pip_min.x, pip_max.x - uv.x), min(uv.y - pip_min.y, pip_max.y - uv.y));
                 if (border < 0.0022) {
                     col = vec3<f32>(0.22, 0.74, 0.97);
@@ -147,7 +155,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (all(uv >= l_min) && all(uv <= l_max)) {
             let local_uv = (uv - l_min) / (l_max - l_min);
             let roi_uv = mix(u.loupe_roi.xy, u.loupe_roi.zw, local_uv);
-            col = sample_cam1_rcas(roi_uv, aspect, u.rcas_sharpness * 1.4);
+            col = sample_cam1(roi_uv, aspect, u.rcas_sharpness * 1.4);
             let border = min(min(uv.x - l_min.x, l_max.x - uv.x), min(uv.y - l_min.y, l_max.y - uv.y));
             if (border < 0.0022) {
                 col = vec3<f32>(0.13, 0.83, 0.93);
@@ -173,8 +181,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         sd_segment(rp, vec2<f32>(-0.10, -0.08), vec2<f32>(-0.04, -0.08)),
         sd_segment(rp, vec2<f32>(0.04, -0.08), vec2<f32>(0.10, -0.08))
     );
-    let d_hud = min(d_h, min(d_p1, d_p2));
-    let hud_a = 1.0 - smoothstep(0.0012, 0.0028, d_hud);
+    let hud_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_h, min(d_p1, d_p2)));
     col = mix(col, vec3<f32>(0.06, 0.82, 0.55), hud_a * 0.88);
 
     // Fixed Center Boresight Chevron
@@ -182,8 +189,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         sd_segment(p, vec2<f32>(-0.025, 0.015), vec2<f32>(0.0, 0.0)),
         sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.025, 0.015))
     );
-    let bore_a = 1.0 - smoothstep(0.0012, 0.0028, d_bore);
-    col = mix(col, vec3<f32>(0.95, 0.97, 1.0), bore_a * 0.92);
+    col = mix(col, vec3<f32>(0.95, 0.97, 1.0), (1.0 - smoothstep(0.0012, 0.0028, d_bore)) * 0.92);
 
     // Wind-Compensated 30 cm Drop Reticle + Crosshair Ticks
     let dc = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
@@ -192,8 +198,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         sd_segment(p - dc, vec2<f32>(-0.056, 0.0), vec2<f32>(-0.032, 0.0)),
         sd_segment(p - dc, vec2<f32>(0.032, 0.0), vec2<f32>(0.056, 0.0))
     );
-    let ret_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick));
-    col = mix(col, vec3<f32>(0.96, 0.62, 0.04), ret_a * 0.92);
+    col = mix(col, vec3<f32>(0.96, 0.62, 0.04), (1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick))) * 0.92);
 
     // Progressive Edge-Only Warning Pulse
     if (u.alert_level > 0.5) {

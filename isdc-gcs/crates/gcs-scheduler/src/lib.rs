@@ -47,6 +47,23 @@ pub fn query_system_power() -> SystemPowerState {
     SystemPowerState::default()
 }
 
+/// Query the active Windows display refresh rate (e.g. 60 Hz or 144 Hz).
+pub fn query_display_refresh_hz() -> u16 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+        let mut dm: DEVMODEW = unsafe { core::mem::zeroed() };
+        dm.dmSize = core::mem::size_of::<DEVMODEW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(core::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 500 {
+            return dm.dmDisplayFrequency as u16;
+        }
+    }
+    60
+}
+
 /// Compute effective capability score for a node on a specific task.
 pub fn score_node_for_task(node: &NodeCapabilityBeacon, task: WorkloadTask) -> f32 {
     let base_gpu: f32 = match node.gpu_tier {

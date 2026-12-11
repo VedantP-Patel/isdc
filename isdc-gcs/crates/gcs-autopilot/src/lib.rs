@@ -6,9 +6,83 @@
 //! - `.toml` module profile delta-flasher, 6-axis accel solver, and `.bin`/`.ulg` parser.
 
 use gcs_protocol::{AutopilotKind, KillSwitchState, LoraInterlockFrame, NormalizedTelemetry};
+use mavlink::ardupilotmega::MavMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Cursor;
+use std::net::UdpSocket;
 use thiserror::Error;
+
+/// Non-blocking MAVLink v2 UDP telemetry listener (strictly read-only in Competition Mode).
+pub struct MavlinkUdpReader {
+    socket: Option<UdpSocket>,
+    pub packets_rx: u64,
+    pub rc_channels: [u16; 8],
+}
+
+impl MavlinkUdpReader {
+    pub fn bind(port: u16) -> Self {
+        let socket = UdpSocket::bind(("0.0.0.0", port))
+            .ok()
+            .and_then(|s| {
+                s.set_nonblocking(true).ok()?;
+                Some(s)
+            });
+        Self {
+            socket,
+            packets_rx: 0,
+            rc_channels: [1500; 8],
+        }
+    }
+
+    pub fn poll_into(&mut self, telem: &mut NormalizedTelemetry) {
+        let Some(ref sock) = self.socket else { return };
+        let mut buf = [0u8; 512];
+        while let Ok((len, _)) = sock.recv_from(&mut buf) {
+            let mut cur = mavlink::peek_reader::PeekReader::new(Cursor::new(&buf[..len]));
+            if let Ok((_hdr, msg)) = mavlink::read_v2_msg::<MavMessage, _>(&mut cur) {
+                self.packets_rx += 1;
+                match msg {
+                    MavMessage::HEARTBEAT(hb) => {
+                        telem.autopilot = detect_autopilot_from_mav_type(hb.autopilot as u8);
+                        telem.armed = (hb.base_mode.bits() & 128) != 0;
+                    }
+                    MavMessage::ATTITUDE(att) => {
+                        telem.roll_rad = att.roll;
+                        telem.pitch_rad = att.pitch;
+                        telem.yaw_rad = att.yaw;
+                    }
+                    MavMessage::VFR_HUD(hud) => {
+                        telem.vx_mps = hud.groundspeed;
+                        telem.agl_ft = hud.alt * 3.28084;
+                    }
+                    MavMessage::GLOBAL_POSITION_INT(gp) => {
+                        telem.gps_lat = gp.lat as f64 / 1e7;
+                        telem.gps_lon = gp.lon as f64 / 1e7;
+                        telem.agl_ft = (gp.relative_alt as f32 / 1000.0) * 3.28084;
+                    }
+                    MavMessage::SYS_STATUS(sys) => {
+                        telem.battery_v = sys.voltage_battery as f32 / 1000.0;
+                        telem.battery_a = (sys.current_battery as f32 / 100.0).max(0.0);
+                        if sys.battery_remaining >= 0 {
+                            telem.battery_remaining_pct = sys.battery_remaining as u8;
+                        }
+                    }
+                    MavMessage::RC_CHANNELS(rc) => {
+                        self.rc_channels = [
+                            rc.chan1_raw, rc.chan2_raw, rc.chan3_raw, rc.chan4_raw,
+                            rc.chan5_raw, rc.chan6_raw, rc.chan7_raw, rc.chan8_raw,
+                        ];
+                        let (zone, ret) = decode_rc_aux_actions(rc.chan7_raw, rc.chan8_raw);
+                        telem.rc_aux_bookmark_zone = zone;
+                        telem.rc_aux_reticle_toggle = ret;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OperatingMode {

@@ -2,13 +2,13 @@
 
 use clap::{Parser, ValueEnum};
 use eframe::egui;
-use gcs_autopilot::OperatingMode;
+use gcs_autopilot::{MavlinkUdpReader, OperatingMode};
 use gcs_mesh::MeshTransport;
 use gcs_protocol::{
     stream_id, DetectionBoxSet, GpuTier, LoraInterlockFrame, MeshMessage, NodeCapabilityBeacon,
     NormalizedTelemetry, PowerProfile, MESH_PORT,
 };
-use gcs_scheduler::{compute_assignments, query_system_power};
+use gcs_scheduler::{compute_assignments, query_display_refresh_hz, query_system_power};
 use gcs_ui::{GcsApp, HudSnapshot};
 use gcs_vision::camera::spawn_laptop_webcam;
 use gcs_vision::detector::LiveDetector;
@@ -95,6 +95,8 @@ fn main() -> eframe::Result<()> {
             cam2_label: "OFFLINE".to_string(),
             cam1_frame: None,
             cam2_frame: None,
+            rc_channels: [1500; 8],
+            mavlink_packets: 0,
         }
     };
 
@@ -159,6 +161,7 @@ fn main() -> eframe::Result<()> {
         .name("gcs-mesh-loop".to_string())
         .spawn(move || {
             let mut mesh = MeshTransport::new(local_node_id, MESH_PORT);
+            let mut mav_udp = MavlinkUdpReader::bind(14550);
             let mut power_profile = initial_power;
             let mut swapped = false;
             let start = Instant::now();
@@ -173,6 +176,7 @@ fn main() -> eframe::Result<()> {
                     swapped = s;
                 }
                 let sys_pwr = query_system_power();
+                let panel_hz = query_display_refresh_hz();
                 let local_node = NodeCapabilityBeacon {
                     node_id: local_node_id,
                     hostname: "ISDC-PILOT".to_string(),
@@ -185,7 +189,7 @@ fn main() -> eframe::Result<()> {
                     battery_pct: sys_pwr.battery_pct,
                     battery_saver: sys_pwr.battery_saver,
                     power_profile,
-                    panel_hz: 144,
+                    panel_hz,
                     has_lora_usb: true,
                     has_bench_hid: cli.bench_mode,
                     is_pilot_pinned: true,
@@ -207,6 +211,7 @@ fn main() -> eframe::Result<()> {
 
                 let t = start.elapsed().as_secs_f32();
                 let mut telem = NormalizedTelemetry::default();
+                mav_udp.poll_into(&mut telem);
                 if cli.simulate {
                     telem.agl_ft = 15.0 + (t * 0.6).sin() * 8.5;
                     telem.roll_rad = (t * 0.9).sin() * 0.14;
@@ -289,12 +294,14 @@ fn main() -> eframe::Result<()> {
                     assignments,
                     mode,
                     local_power_profile: power_profile,
-                    panel_hz: 144,
+                    panel_hz,
                     peer_lost_banner: None,
                     cam1_label,
                     cam2_label,
                     cam1_frame,
                     cam2_frame,
+                    rc_channels: mav_udp.rc_channels,
+                    mavlink_packets: mav_udp.packets_rx,
                 });
                 frame_id += 1;
                 std::thread::sleep(Duration::from_millis(16));
