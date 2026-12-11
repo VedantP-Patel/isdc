@@ -107,6 +107,7 @@ struct HudShaderResources {
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    cam_tex_format: wgpu::TextureFormat,
     cam1_tex: wgpu::Texture,
     cam1_size: (u32, u32),
     cam1_seq: u64,
@@ -133,8 +134,13 @@ impl HudShaderResources {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let cam1_tex = Self::create_cam_texture(device, 4, 4, "Cam1");
-        let cam2_tex = Self::create_cam_texture(device, 4, 4, "Cam2");
+        let cam_tex_format = if target_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let cam1_tex = Self::create_cam_texture(device, 4, 4, cam_tex_format, "Cam1");
+        let cam2_tex = Self::create_cam_texture(device, 4, 4, cam_tex_format, "Cam2");
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("HUD BGL"),
             entries: &[
@@ -213,6 +219,7 @@ impl HudShaderResources {
             bind_group,
             uniform_buffer,
             sampler,
+            cam_tex_format,
             cam1_tex,
             cam1_size: (4, 4),
             cam1_seq: 0,
@@ -222,7 +229,13 @@ impl HudShaderResources {
         }
     }
 
-    fn create_cam_texture(device: &wgpu::Device, width: u32, height: u32, label: &str) -> wgpu::Texture {
+    fn create_cam_texture(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -233,7 +246,7 @@ impl HudShaderResources {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
@@ -444,10 +457,9 @@ impl eframe::App for GcsApp {
                     ui.heading("Vision, Super-Resolution & Output Settings");
                     ui.add_space(8.0);
                     ui.group(|ui| {
-                        ui.strong("Active Upscaling & Sharpening Backends");
-                        ui.colored_label(theme::SEMANTIC_SAFE, "WGSL FSR-EASU + RCAS Shader: ACTIVE (Running on GPU)");
-                        ui.colored_label(theme::TEXT_MUTED, "NVIDIA Streamline DLSS / Reflex: Not installed (requires --features native-vision-sdk + SDK DLLs)");
-                        ui.colored_label(theme::TEXT_MUTED, "AMD FidelityFX FSR 3.1 SDK: Not installed (requires --features native-vision-sdk + SDK DLLs)");
+                        ui.strong("Active GPU Video Pipeline");
+                        ui.colored_label(theme::SEMANTIC_SAFE, "WGSL FSR-EASU + RCAS Super-Resolution: ACTIVE (Built-in, All GPUs)");
+                        ui.colored_label(theme::SEMANTIC_MESH, "True-Color sRGB/Unorm Pass-Through: ACTIVE");
                     });
                     ui.add_space(8.0);
                     ui.group(|ui| {
@@ -778,7 +790,7 @@ impl egui_wgpu::CallbackTrait for HudPaintCallback {
             if let Some(ref f) = self.cam1_frame {
                 if f.seq != res.cam1_seq && f.width > 0 && f.height > 0 {
                     if res.cam1_size != (f.width, f.height) {
-                        res.cam1_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, "Cam1");
+                        res.cam1_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, res.cam_tex_format, "Cam1");
                         res.cam1_size = (f.width, f.height);
                         rebound = true;
                     }
@@ -794,7 +806,7 @@ impl egui_wgpu::CallbackTrait for HudPaintCallback {
             if let Some(ref f) = self.cam2_frame {
                 if f.seq != res.cam2_seq && f.width > 0 && f.height > 0 {
                     if res.cam2_size != (f.width, f.height) {
-                        res.cam2_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, "Cam2");
+                        res.cam2_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, res.cam_tex_format, "Cam2");
                         res.cam2_size = (f.width, f.height);
                         rebound = true;
                     }

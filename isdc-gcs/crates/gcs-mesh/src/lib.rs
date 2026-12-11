@@ -231,9 +231,9 @@ impl MeshTransport {
         &self.nics
     }
 
-    /// Re-poll Windows/Linux NICs every 250 ms for hot-plugged Ethernet APIPA or Wi-Fi.
+    /// Re-poll Windows/Linux NICs every 2000 ms for hot-plugged Ethernet APIPA or Wi-Fi.
     pub fn refresh_interfaces(&mut self) {
-        if self.last_nic_poll.elapsed() < Duration::from_millis(250) {
+        if self.last_nic_poll.elapsed() < Duration::from_millis(2000) {
             return;
         }
         self.last_nic_poll = Instant::now();

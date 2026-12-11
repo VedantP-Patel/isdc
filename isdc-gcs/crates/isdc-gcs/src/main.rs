@@ -157,6 +157,23 @@ fn main() -> eframe::Result<()> {
             .ok();
     }
 
+    // Dedicated 0.5 Hz LoRa USB COM poller (never block or spam Windows PnP on the video loop!)
+    let latest_lora = Arc::new(Mutex::new(LoraInterlockFrame::default()));
+    {
+        let lora_slot = Arc::clone(&latest_lora);
+        std::thread::Builder::new()
+            .name("gcs-lora-poller".to_string())
+            .spawn(move || loop {
+                if let Some(frame) = gcs_lora_bridge::probe_and_read_once(local_node_id) {
+                    if let Ok(mut g) = lora_slot.lock() {
+                        *g = frame;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2000));
+            })
+            .ok();
+    }
+
     std::thread::Builder::new()
         .name("gcs-mesh-loop".to_string())
         .spawn(move || {
@@ -167,6 +184,9 @@ fn main() -> eframe::Result<()> {
             let start = Instant::now();
             let mut frame_id = 0u64;
             let mut last_beacon = Instant::now() - Duration::from_secs(1);
+            let mut last_sys_poll = Instant::now() - Duration::from_secs(5);
+            let mut sys_pwr = query_system_power();
+            let mut panel_hz = query_display_refresh_hz();
 
             loop {
                 while let Ok(p) = pwr_rx.try_recv() {
@@ -175,8 +195,11 @@ fn main() -> eframe::Result<()> {
                 while let Ok(s) = swap_rx.try_recv() {
                     swapped = s;
                 }
-                let sys_pwr = query_system_power();
-                let panel_hz = query_display_refresh_hz();
+                if last_sys_poll.elapsed() >= Duration::from_secs(2) {
+                    last_sys_poll = Instant::now();
+                    sys_pwr = query_system_power();
+                    panel_hz = query_display_refresh_hz();
+                }
                 let local_node = NodeCapabilityBeacon {
                     node_id: local_node_id,
                     hostname: "ISDC-PILOT".to_string(),
@@ -284,7 +307,7 @@ fn main() -> eframe::Result<()> {
 
                 let nodes = vec![local_node];
                 let assignments = compute_assignments(&nodes, local_node_id);
-                let lora = gcs_lora_bridge::probe_and_read_once(local_node_id).unwrap_or_default();
+                let lora = latest_lora.lock().map(|g| g.clone()).unwrap_or_default();
 
                 buf_tx.write(HudSnapshot {
                     telemetry: telem,
@@ -304,7 +327,7 @@ fn main() -> eframe::Result<()> {
                     mavlink_packets: mav_udp.packets_rx,
                 });
                 frame_id += 1;
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(33));
             }
         })
         .ok();
@@ -315,7 +338,7 @@ fn main() -> eframe::Result<()> {
             .with_title("ISDC 2027 Elastic Mesh GCS"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            present_mode: wgpu::PresentMode::Mailbox,
+            present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: Some(1),
             ..Default::default()
         },

@@ -61,16 +61,23 @@ const PHONE_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
-  <button id="btn">START PHONE CAMERA &amp; ALL SENSORS</button>
+  <button id="btn">START COOL STREAM (480p20)</button>
+  <button id="hdBtn" style="margin-top:8px;background:#1a222e;color:#38bdf8;border:1px solid #222b38;padding:10px;font-size:14px;">MODE: COOL 480p20 (Tap for HD 720p24)</button>
   <div id="stats">Status: Ready (USB/Wi-Fi)</div>
   <video id="vid" autoplay playsinline muted></video>
-  <canvas id="cvs" width="1280" height="720" style="display:none"></canvas>
+  <canvas id="cvs" width="854" height="480" style="display:none"></canvas>
 <script>
 const btn = document.getElementById('btn');
+const hdBtn = document.getElementById('hdBtn');
 const stats = document.getElementById('stats');
 const vid = document.getElementById('vid');
 const cvs = document.getElementById('cvs');
-const ctx = cvs.getContext('2d');
+const ctx = cvs.getContext('2d', { alpha: false });
+let hdMode = false;
+hdBtn.onclick = () => {
+  hdMode = !hdMode;
+  hdBtn.innerText = hdMode ? "MODE: HD 720p24 (Higher Heat)" : "MODE: COOL 480p20 (Tap for HD 720p24)";
+};
 let sensor = { roll_deg:0, pitch_deg:0, yaw_deg:0, ax:0, ay:0, az:9.8, lat:null, lon:null, alt_m:null, battery_pct:null, charging:null };
 
 btn.onclick = async () => {
@@ -97,7 +104,7 @@ btn.onclick = async () => {
       sensor.lat = p.coords.latitude;
       sensor.lon = p.coords.longitude;
       sensor.alt_m = p.coords.altitude;
-    }, ()=>{}, { enableHighAccuracy:true });
+    }, ()=>{}, { enableHighAccuracy:false, maximumAge:5000 });
   }
   if (navigator.getBattery) {
     navigator.getBattery().then(b => {
@@ -108,35 +115,41 @@ btn.onclick = async () => {
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 854 }, height: { ideal: 480 }, frameRate: { ideal: 20 } },
       audio: false
     });
     vid.srcObject = stream;
-    const sendVideoFrame = () => {
-      if (ws.readyState === 1 && vid.readyState >= 2) {
-        const vw = vid.videoWidth || 1280;
-        const vh = vid.videoHeight || 720;
-        if (cvs.width !== vw || cvs.height !== vh) { cvs.width = vw; cvs.height = vh; }
-        ctx.drawImage(vid, 0, 0, vw, vh);
+    let lastSend = 0;
+    const sendVideoFrame = (now) => {
+      const minGap = hdMode ? 41 : 50; // 24 fps HD or 20 fps Cool
+      if (ws.readyState === 1 && vid.readyState >= 2 && ws.bufferedAmount < 65536 && (now - lastSend) >= minGap) {
+        lastSend = now;
+        const tw = hdMode ? 1280 : 854;
+        const th = hdMode ? 720 : 480;
+        if (cvs.width !== tw || cvs.height !== th) { cvs.width = tw; cvs.height = th; }
+        ctx.drawImage(vid, 0, 0, tw, th);
         cvs.toBlob(blob => {
-          if (blob && ws.readyState === 1) blob.arrayBuffer().then(b => ws.send(b));
+          if (blob && ws.readyState === 1 && ws.bufferedAmount < 65536) {
+            blob.arrayBuffer().then(b => ws.send(b));
+          }
           if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
-          else setTimeout(sendVideoFrame, 33);
-        }, 'image/jpeg', 0.85);
+          else setTimeout(() => sendVideoFrame(performance.now()), minGap);
+        }, 'image/jpeg', hdMode ? 0.78 : 0.72);
       } else {
-        setTimeout(sendVideoFrame, 33);
+        if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
+        else setTimeout(() => sendVideoFrame(performance.now()), 33);
       }
     };
     if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
-    else setTimeout(sendVideoFrame, 33);
+    else setTimeout(() => sendVideoFrame(performance.now()), 50);
   } catch (err) { stats.innerText = "Cam err: " + err; }
 
   setInterval(() => {
-    if (ws.readyState === 1) {
+    if (ws.readyState === 1 && ws.bufferedAmount < 16384) {
       ws.send(JSON.stringify(sensor));
-      stats.innerText = `720p | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} Y:${sensor.yaw_deg.toFixed(1)} | Acc:(${sensor.ax.toFixed(1)},${sensor.ay.toFixed(1)},${sensor.az.toFixed(1)}) | Bat:${sensor.battery_pct ?? '--'}%`;
+      stats.innerText = `${hdMode ? '720p' : '480p'} | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} Y:${sensor.yaw_deg.toFixed(1)} | Bat:${sensor.battery_pct ?? '--'}%`;
     }
-  }, 20);
+  }, 66);
 };
 </script>
 </body>

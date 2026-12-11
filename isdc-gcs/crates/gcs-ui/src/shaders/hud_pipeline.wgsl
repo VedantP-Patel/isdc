@@ -62,7 +62,7 @@ fn cover_uv(uv: vec2<f32>, box_aspect: f32, tex_dims: vec2<u32>) -> vec2<f32> {
 
 fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
     let c = textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
-    if (u.upscaler_mode < 0.5) {
+    if (u.upscaler_mode < 0.5 || sharp <= 0.01) {
         return c;
     }
     let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
@@ -73,23 +73,16 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        // Edge-Adaptive Spatial Upscaling (EASU-style directional Lanczos blend)
-        let nw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb;
-        let ne = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, -texel.y), 0.0).rgb;
-        let sw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, texel.y), 0.0).rgb;
-        let se = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, texel.y), 0.0).rgb;
         let grad_x = abs(dot(e - w, vec3<f32>(0.299, 0.587, 0.114)));
         let grad_y = abs(dot(s - n, vec3<f32>(0.299, 0.587, 0.114)));
         let dir_blend = select(0.5 * (n + s), 0.5 * (e + w), grad_y > grad_x);
-        let diag = 0.25 * (nw + ne + sw + se);
-        base = mix(c, mix(dir_blend, diag, 0.25), 0.28);
+        base = mix(c, dir_blend, 0.22);
     }
 
-    // RCAS (Robust Contrast Adaptive Sharpening) with anti-ringing clamp
     let mn = min(c, min(min(n, s), min(e, w)));
     let mx = max(c, max(max(n, s), max(e, w)));
     let high_pass = base * 4.0 - (n + s + e + w);
-    return clamp(base + high_pass * (sharp * 0.28), mn, mx);
+    return clamp(base + high_pass * (sharp * 0.24), mn, mx);
 }
 
 fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
@@ -163,42 +156,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Tactical SDF Artificial Horizon + Center Boresight + Pitch Ticks
+    // Tactical SDF Artificial Horizon + Center Boresight + Drop Reticle (early-out outside center)
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-    let c_r = cos(u.roll_rad);
-    let s_r = sin(u.roll_rad);
-    let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.35);
+    if (abs(p.x) < 0.34 && abs(p.y) < 0.34) {
+        let c_r = cos(u.roll_rad);
+        let s_r = sin(u.roll_rad);
+        let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.35);
 
-    let d_h = min(
-        sd_segment(rp, vec2<f32>(-0.22, 0.0), vec2<f32>(-0.06, 0.0)),
-        sd_segment(rp, vec2<f32>(0.06, 0.0), vec2<f32>(0.22, 0.0))
-    );
-    let d_p1 = min(
-        sd_segment(rp, vec2<f32>(-0.10, 0.08), vec2<f32>(-0.04, 0.08)),
-        sd_segment(rp, vec2<f32>(0.04, 0.08), vec2<f32>(0.10, 0.08))
-    );
-    let d_p2 = min(
-        sd_segment(rp, vec2<f32>(-0.10, -0.08), vec2<f32>(-0.04, -0.08)),
-        sd_segment(rp, vec2<f32>(0.04, -0.08), vec2<f32>(0.10, -0.08))
-    );
-    let hud_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_h, min(d_p1, d_p2)));
-    col = mix(col, vec3<f32>(0.06, 0.82, 0.55), hud_a * 0.88);
+        let d_h = min(
+            sd_segment(rp, vec2<f32>(-0.22, 0.0), vec2<f32>(-0.06, 0.0)),
+            sd_segment(rp, vec2<f32>(0.06, 0.0), vec2<f32>(0.22, 0.0))
+        );
+        let d_p1 = min(
+            sd_segment(rp, vec2<f32>(-0.10, 0.08), vec2<f32>(-0.04, 0.08)),
+            sd_segment(rp, vec2<f32>(0.04, 0.08), vec2<f32>(0.10, 0.08))
+        );
+        let d_p2 = min(
+            sd_segment(rp, vec2<f32>(-0.10, -0.08), vec2<f32>(-0.04, -0.08)),
+            sd_segment(rp, vec2<f32>(0.04, -0.08), vec2<f32>(0.10, -0.08))
+        );
+        let hud_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_h, min(d_p1, d_p2)));
+        col = mix(col, vec3<f32>(0.06, 0.82, 0.55), hud_a * 0.88);
 
-    // Fixed Center Boresight Chevron
-    let d_bore = min(
-        sd_segment(p, vec2<f32>(-0.025, 0.015), vec2<f32>(0.0, 0.0)),
-        sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.025, 0.015))
-    );
-    col = mix(col, vec3<f32>(0.95, 0.97, 1.0), (1.0 - smoothstep(0.0012, 0.0028, d_bore)) * 0.92);
+        let d_bore = min(
+            sd_segment(p, vec2<f32>(-0.025, 0.015), vec2<f32>(0.0, 0.0)),
+            sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.025, 0.015))
+        );
+        col = mix(col, vec3<f32>(0.95, 0.97, 1.0), (1.0 - smoothstep(0.0012, 0.0028, d_bore)) * 0.92);
 
-    // Wind-Compensated 30 cm Drop Reticle + Crosshair Ticks
-    let dc = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
-    let d_ring = abs(length(p - dc) - 0.042);
-    let d_rtick = min(
-        sd_segment(p - dc, vec2<f32>(-0.056, 0.0), vec2<f32>(-0.032, 0.0)),
-        sd_segment(p - dc, vec2<f32>(0.032, 0.0), vec2<f32>(0.056, 0.0))
-    );
-    col = mix(col, vec3<f32>(0.96, 0.62, 0.04), (1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick))) * 0.92);
+        let dc = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
+        let d_ring = abs(length(p - dc) - 0.042);
+        let d_rtick = min(
+            sd_segment(p - dc, vec2<f32>(-0.056, 0.0), vec2<f32>(-0.032, 0.0)),
+            sd_segment(p - dc, vec2<f32>(0.032, 0.0), vec2<f32>(0.056, 0.0))
+        );
+        col = mix(col, vec3<f32>(0.96, 0.62, 0.04), (1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick))) * 0.92);
+    }
 
     // Progressive Edge-Only Warning Pulse
     if (u.alert_level > 0.5) {

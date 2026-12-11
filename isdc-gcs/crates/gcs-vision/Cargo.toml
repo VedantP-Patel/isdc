@@ -3,10 +3,6 @@ name = "gcs-vision"
 version.workspace = true
 edition.workspace = true
 
-[features]
-default = []
-native-vision-sdk = []
-
 [dependencies]
 gcs-protocol = { path = "../gcs-protocol" }
 rtrb.workspace = true
