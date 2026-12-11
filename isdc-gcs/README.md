@@ -4,9 +4,13 @@ Self-contained Rust + WGPU/WGSL + `egui` Ground Control Station, hardware-adapti
 
 ---
 
-## 1. Quick Start on Any Fresh Windows Laptop
+## 1. Zero-Install Quick Start (No Rust / No Compilers Needed)
 
-After cloning this repository from GitHub on a second or third laptop (even if Rust/GCC are not installed yet):
+For a second or third laptop that just wants to run the GCS immediately:
+1. Download **`isdc-gcs-windows-x86_64.zip`** from the [GitHub Releases](https://github.com/VedantP-Patel/isdc/releases/latest) page, unzip it, and **double-click `start-gcs.bat`**.
+2. Or, if you cloned the repo without Rust installed, simply double-click `start-gcs.bat` (or run `.\start-gcs.ps1`)—it automatically downloads the pre-built `isdc-gcs.exe` from GitHub Releases and launches it.
+
+### Building From Source (Optional — Only for Developers)
 
 ```powershell
 cd isdc-gcs

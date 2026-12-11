@@ -1,0 +1,38 @@
+name: Build & Release isdc-gcs (Windows)
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "isdc-gcs/**"
+      - ".github/workflows/release-gcs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build isdc-gcs.exe (release)
+        working-directory: isdc-gcs
+        run: cargo build --release --bin isdc-gcs
+      - name: Package portable bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item isdc-gcs/target/release/isdc-gcs.exe dist/isdc-gcs.exe
+          Copy-Item isdc-gcs/start-gcs.bat dist/start-gcs.bat
+          Copy-Item isdc-gcs/start-gcs.ps1 dist/start-gcs.ps1
+          Compress-Archive -Path dist/* -DestinationPath isdc-gcs-windows-x86_64.zip -Force
+      - name: Publish to GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: ISDC-GCS Latest Portable Binary
+          files: |
+            dist/isdc-gcs.exe
+            isdc-gcs-windows-x86_64.zip
