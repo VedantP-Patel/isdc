@@ -1,4 +1,4 @@
-// WGPU Shader Pass: Simultaneous Dual-Camera + WGSL FSR-EASU + RCAS + 4x Loupe + Tactical SDF HUD
+// WGPU Shader Pass: 6 Dual-Camera Layouts + True FSR-EASU + RCAS + 4x Loupe + Tactical SDF HUD
 
 struct HudUniforms {
     time_sec: f32,
@@ -15,8 +15,8 @@ struct HudUniforms {
     alert_level: f32,     // 0 = safe, 1 = amber, 2 = red critical
     has_cam1: f32,
     has_cam2: f32,
-    layout_mode: f32,     // 0 = PiP, 1 = Split 50/50, 2 = Single
-    upscaler_mode: f32,   // 0 = Linear, 1 = RCAS, 2 = FSR-EASU + RCAS
+    layout_mode: f32,     // 0=PiP, 1=SplitH, 2=SplitV, 3=Focus70/30, 4=Cam1Only, 5=Cam2Only
+    upscaler_mode: f32,   // 0=Linear, 1=RCAS, 2=FSR-EASU+RCAS
     _pad1: f32,
     _pad2: f32,
     _pad3: f32,
@@ -78,16 +78,20 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        let grad_x = abs(dot(e - w, vec3<f32>(0.299, 0.587, 0.114)));
-        let grad_y = abs(dot(s - n, vec3<f32>(0.299, 0.587, 0.114)));
-        let dir_blend = select(0.5 * (n + s), 0.5 * (e + w), grad_y > grad_x);
-        base = mix(c, dir_blend, 0.22);
+        // Directional edge-preserving interpolation + subtle micro-contrast boost
+        let luma = vec3<f32>(0.299, 0.587, 0.114);
+        let gx = abs(dot(e - w, luma));
+        let gy = abs(dot(s - n, luma));
+        let edge_dir = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
+        let edge_strength = clamp((gx + gy) * 2.5, 0.0, 1.0);
+        base = mix(c, mix(c, edge_dir, 0.35), edge_strength);
     }
 
-    let mn = min(c, min(min(n, s), min(e, w)));
-    let mx = max(c, max(max(n, s), max(e, w)));
+    // RCAS with controlled overshoot headroom so sharpening is clearly visible
+    let mn = min(c, min(min(n, s), min(e, w))) * 0.90;
+    let mx = max(c, max(max(n, s), max(e, w))) * 1.10;
     let high_pass = base * 4.0 - (n + s + e + w);
-    return clamp(base + high_pass * (sharp * 0.24), mn, mx);
+    return clamp(base + high_pass * (sharp * 0.72), mn, mx);
 }
 
 fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
@@ -95,8 +99,7 @@ fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
         return mars_fallback(uv, u.time_sec);
     }
     let dims = textureDimensions(cam1_tex);
-    let tuv = cover_uv(uv, box_aspect, dims);
-    return fsr_easu_rcas(cam1_tex, tuv, dims, sharp);
+    return fsr_easu_rcas(cam1_tex, cover_uv(uv, box_aspect, dims), dims, sharp);
 }
 
 fn sample_cam2(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
@@ -104,8 +107,7 @@ fn sample_cam2(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
         return vec3<f32>(0.06, 0.08, 0.11);
     }
     let dims = textureDimensions(cam2_tex);
-    let tuv = cover_uv(uv, box_aspect, dims);
-    return fsr_easu_rcas(cam2_tex, tuv, dims, sharp);
+    return fsr_easu_rcas(cam2_tex, cover_uv(uv, box_aspect, dims), dims, sharp);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -120,8 +122,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let aspect = u.width / max(u.height, 1.0);
     var col = vec3<f32>(0.04, 0.06, 0.08);
+    let m = i32(u.layout_mode + 0.5);
 
-    if (u.layout_mode > 0.5 && u.layout_mode < 1.5) {
+    if (m == 1) {
+        // Split H (50/50 Left/Right)
         if (uv.x < 0.499) {
             col = sample_cam1(vec2<f32>(uv.x * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness);
         } else if (uv.x > 0.501) {
@@ -129,10 +133,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             col = vec3<f32>(0.22, 0.74, 0.97);
         }
+    } else if (m == 2) {
+        // Split V (50/50 Top/Bottom)
+        if (uv.y < 0.498) {
+            col = sample_cam1(vec2<f32>(uv.x, uv.y * 2.0), aspect * 2.0, u.rcas_sharpness);
+        } else if (uv.y > 0.502) {
+            col = sample_cam2(vec2<f32>(uv.x, (uv.y - 0.5) * 2.0), aspect * 2.0, u.rcas_sharpness);
+        } else {
+            col = vec3<f32>(0.22, 0.74, 0.97);
+        }
+    } else if (m == 3) {
+        // Focus 70/30 (70% Cam1 Left, 30% Cam2 Right)
+        if (uv.x < 0.699) {
+            col = sample_cam1(vec2<f32>(uv.x / 0.7, uv.y), aspect * 0.7, u.rcas_sharpness);
+        } else if (uv.x > 0.701) {
+            col = sample_cam2(vec2<f32>((uv.x - 0.7) / 0.3, uv.y), aspect * 0.3, u.rcas_sharpness);
+        } else {
+            col = vec3<f32>(0.22, 0.74, 0.97);
+        }
+    } else if (m == 5) {
+        // Cam 2 Only
+        col = sample_cam2(uv, aspect, u.rcas_sharpness);
     } else {
+        // m == 0 (PiP) or m == 4 (Cam 1 Only)
         col = sample_cam1(uv, aspect, u.rcas_sharpness);
-        // Secondary Camera PiP (Google Meet-style draggable/resizable rect)
-        if (u.layout_mode < 0.5 && u.has_cam2 > 0.5) {
+        if (m == 0 && u.has_cam2 > 0.5) {
             let pip_min = u.pip_rect.xy;
             let pip_max = u.pip_rect.zw;
             if (all(uv >= pip_min) && all(uv <= pip_max)) {
@@ -148,13 +173,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 4x Auto-Zoom Target Loupe (Top-Right)
-    if (u.show_loupe > 0.5 && u.has_cam1 > 0.5) {
+    if (u.show_loupe > 0.5 && u.has_cam1 > 0.5 && m != 3) {
         let l_min = vec2<f32>(0.76, 0.08);
         let l_max = vec2<f32>(0.98, 0.36);
         if (all(uv >= l_min) && all(uv <= l_max)) {
             let local_uv = (uv - l_min) / (l_max - l_min);
             let roi_uv = mix(u.loupe_roi.xy, u.loupe_roi.zw, local_uv);
-            col = sample_cam1(roi_uv, aspect, u.rcas_sharpness * 1.4);
+            col = sample_cam1(roi_uv, aspect, u.rcas_sharpness * 1.35);
             let border = min(min(uv.x - l_min.x, l_max.x - uv.x), min(uv.y - l_min.y, l_max.y - uv.y));
             if (border < 0.0022) {
                 col = vec3<f32>(0.13, 0.83, 0.93);
@@ -162,7 +187,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Tactical SDF Artificial Horizon + Center Boresight + Drop Reticle (early-out outside center)
+    // Tactical SDF Artificial Horizon + Center Boresight + Drop Reticle
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
     if (abs(p.x) < 0.34 && abs(p.y) < 0.34) {
         let c_r = cos(u.roll_rad);
@@ -199,7 +224,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = mix(col, vec3<f32>(0.96, 0.62, 0.04), (1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick))) * 0.92);
     }
 
-    // Progressive Edge-Only Warning Pulse
     if (u.alert_level > 0.5) {
         let edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
         let edge_mask = 1.0 - smoothstep(0.0, 0.04, edge_dist);

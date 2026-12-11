@@ -162,10 +162,10 @@ impl LiveDetector {
         Some(kept)
     }
 
-    /// Fast (< 3 ms) Luminance-Contrast + Color-Saturation connected-region object detector.
+    /// Fast (< 3 ms) 24x18 Local-Neighborhood Contrast + Color-Saturation + Edge region detector.
     fn multi_cue_region_detect(&self, frame: &LiveFrame, camera_id: u8) -> Vec<DetectionBox> {
-        const GW: usize = 16;
-        const GH: usize = 12;
+        const GW: usize = 24;
+        const GH: usize = 18;
         let w = frame.width as usize;
         let h = frame.height as usize;
         if w < GW * 4 || h < GH * 4 || frame.rgba.len() < w * h * 4 {
@@ -174,8 +174,7 @@ impl LiveDetector {
 
         let mut cell_luma = [0.0f32; GW * GH];
         let mut cell_sat = [0.0f32; GW * GH];
-        let mut sum_luma = 0.0f32;
-        let mut sum_sat = 0.0f32;
+        let mut cell_edge = [0.0f32; GW * GH];
 
         for gy in 0..GH {
             let y0 = gy * h / GH;
@@ -185,43 +184,70 @@ impl LiveDetector {
                 let x1 = (gx + 1) * w / GW;
                 let mut l_acc = 0.0f32;
                 let mut s_acc = 0.0f32;
+                let mut e_acc = 0.0f32;
+                let mut prev_l = 0.0f32;
                 let mut cnt = 0.0f32;
-                for y in (y0..y1).step_by(4) {
+                for y in (y0..y1).step_by(3) {
                     let row = y * w;
-                    for x in (x0..x1).step_by(4) {
+                    for x in (x0..x1).step_by(3) {
                         let off = (row + x) * 4;
                         let r = frame.rgba[off] as f32 / 255.0;
                         let g = frame.rgba[off + 1] as f32 / 255.0;
                         let b = frame.rgba[off + 2] as f32 / 255.0;
-                        l_acc += 0.299 * r + 0.587 * g + 0.114 * b;
+                        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                        l_acc += l;
                         s_acc += r.max(g).max(b) - r.min(g).min(b);
+                        if cnt > 0.0 {
+                            e_acc += (l - prev_l).abs();
+                        }
+                        prev_l = l;
                         cnt += 1.0;
                     }
                 }
                 let idx = gy * GW + gx;
                 cell_luma[idx] = l_acc / cnt.max(1.0);
                 cell_sat[idx] = s_acc / cnt.max(1.0);
-                sum_luma += cell_luma[idx];
-                sum_sat += cell_sat[idx];
+                cell_edge[idx] = e_acc / cnt.max(1.0);
             }
         }
 
-        let bg_luma = sum_luma / (GW * GH) as f32;
-        let bg_sat = sum_sat / (GW * GH) as f32;
-
+        // Local 5x5 neighborhood background contrast (robust under uneven lighting)
         let mut active = [false; GW * GH];
         let mut score_grid = [0.0f32; GW * GH];
-        for i in 0..(GW * GH) {
-            let d_luma = (cell_luma[i] - bg_luma).abs();
-            let d_sat = (cell_sat[i] - bg_sat).max(0.0);
-            let sc = d_luma * 1.35 + d_sat * 1.1;
-            score_grid[i] = sc;
-            if sc > 0.24 {
-                active[i] = true;
+        let mut local_bg = [0.0f32; GW * GH];
+
+        for gy in 0..GH {
+            for gx in 0..GW {
+                let mut sum_l = 0.0f32;
+                let mut sum_s = 0.0f32;
+                let mut n_cnt = 0.0f32;
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let nx = gx as isize + dx;
+                        let ny = gy as isize + dy;
+                        if nx >= 0 && nx < GW as isize && ny >= 0 && ny < GH as isize {
+                            let nidx = ny as usize * GW + nx as usize;
+                            sum_l += cell_luma[nidx];
+                            sum_s += cell_sat[nidx];
+                            n_cnt += 1.0;
+                        }
+                    }
+                }
+                let idx = gy * GW + gx;
+                let bg_l = sum_l / n_cnt.max(1.0);
+                let bg_s = sum_s / n_cnt.max(1.0);
+                local_bg[idx] = bg_l;
+
+                let d_luma = (cell_luma[idx] - bg_l).abs();
+                let d_sat = (cell_sat[idx] - bg_s).max(0.0);
+                let sc = d_luma * 1.8 + d_sat * 1.4 + cell_edge[idx] * 0.8;
+                score_grid[idx] = sc;
+                if sc > 0.16 {
+                    active[idx] = true;
+                }
             }
         }
 
-        // Connected-component merge into tight bounding boxes
         let mut visited = [false; GW * GH];
         let mut boxes = Vec::new();
         for sy in 0..GH {
@@ -236,12 +262,16 @@ impl LiveDetector {
                 let (mut min_y, mut max_y) = (sy, sy);
                 let mut peak = 0.0f32;
                 let mut luma_sum = 0.0f32;
+                let mut bg_sum = 0.0f32;
+                let mut sat_sum = 0.0f32;
                 let mut cells = 0usize;
 
                 while let Some((cx, cy)) = stack.pop() {
                     let idx = cy * GW + cx;
                     peak = peak.max(score_grid[idx]);
                     luma_sum += cell_luma[idx];
+                    bg_sum += local_bg[idx];
+                    sat_sum += cell_sat[idx];
                     cells += 1;
                     min_x = min_x.min(cx);
                     max_x = max_x.max(cx);
@@ -261,24 +291,28 @@ impl LiveDetector {
                     }
                 }
 
-                if cells >= 2 && cells <= (GW * GH) / 2 {
+                if cells >= 2 && cells <= (GW * GH) / 3 {
                     let bbox = [
-                        min_x as f32 / GW as f32,
-                        min_y as f32 / GH as f32,
-                        (max_x + 1) as f32 / GW as f32,
-                        (max_y + 1) as f32 / GH as f32,
+                        (min_x as f32 / GW as f32).clamp(0.0, 1.0),
+                        (min_y as f32 / GH as f32).clamp(0.0, 1.0),
+                        ((max_x + 1) as f32 / GW as f32).clamp(0.0, 1.0),
+                        ((max_y + 1) as f32 / GH as f32).clamp(0.0, 1.0),
                     ];
-                    let avg_luma = luma_sum / cells as f32;
-                    let label = if avg_luma > bg_luma + 0.15 {
+                    let avg_l = luma_sum / cells as f32;
+                    let avg_bg = bg_sum / cells as f32;
+                    let avg_s = sat_sum / cells as f32;
+                    let label = if avg_s > 0.35 {
+                        "color_target"
+                    } else if avg_l > avg_bg + 0.08 {
                         "bright_object"
                     } else {
-                        "contrast_target"
+                        "dark_object"
                     };
                     boxes.push(DetectionBox {
                         id: boxes.len() as u32 + 1,
                         camera_id,
                         label: label.to_string(),
-                        confidence: (0.55 + peak * 0.5).clamp(0.55, 0.96),
+                        confidence: (0.52 + peak * 0.75).clamp(0.52, 0.96),
                         bbox_norm: bbox,
                     });
                 }
@@ -286,7 +320,7 @@ impl LiveDetector {
         }
 
         boxes.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        boxes.truncate(4);
+        boxes.truncate(5);
         for (i, b) in boxes.iter_mut().enumerate() {
             b.id = (i + 1) as u32;
         }

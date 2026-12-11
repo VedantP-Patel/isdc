@@ -22,23 +22,42 @@ use triple_buffer::Output;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CameraLayoutMode {
     Pip,
-    Split,
-    Single,
+    SplitH,
+    SplitV,
+    Focus70_30,
+    Cam1Only,
+    Cam2Only,
 }
 
 impl CameraLayoutMode {
     pub fn label(self) -> &'static str {
         match self {
-            CameraLayoutMode::Pip => "PiP",
-            CameraLayoutMode::Split => "Split",
-            CameraLayoutMode::Single => "Single",
+            CameraLayoutMode::Pip => "PiP (Drag)",
+            CameraLayoutMode::SplitH => "Split H",
+            CameraLayoutMode::SplitV => "Split V",
+            CameraLayoutMode::Focus70_30 => "70/30",
+            CameraLayoutMode::Cam1Only => "Cam 1",
+            CameraLayoutMode::Cam2Only => "Cam 2",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            CameraLayoutMode::Pip => CameraLayoutMode::SplitH,
+            CameraLayoutMode::SplitH => CameraLayoutMode::SplitV,
+            CameraLayoutMode::SplitV => CameraLayoutMode::Focus70_30,
+            CameraLayoutMode::Focus70_30 => CameraLayoutMode::Cam1Only,
+            CameraLayoutMode::Cam1Only => CameraLayoutMode::Cam2Only,
+            CameraLayoutMode::Cam2Only => CameraLayoutMode::Pip,
         }
     }
     pub fn as_f32(self) -> f32 {
         match self {
             CameraLayoutMode::Pip => 0.0,
-            CameraLayoutMode::Split => 1.0,
-            CameraLayoutMode::Single => 2.0,
+            CameraLayoutMode::SplitH => 1.0,
+            CameraLayoutMode::SplitV => 2.0,
+            CameraLayoutMode::Focus70_30 => 3.0,
+            CameraLayoutMode::Cam1Only => 4.0,
+            CameraLayoutMode::Cam2Only => 5.0,
         }
     }
 }
@@ -429,11 +448,7 @@ impl eframe::App for GcsApp {
                     ui.separator();
 
                     if ui.button(format!("Layout: {}", self.layout_mode.label())).clicked() {
-                        self.layout_mode = match self.layout_mode {
-                            CameraLayoutMode::Pip => CameraLayoutMode::Split,
-                            CameraLayoutMode::Split => CameraLayoutMode::Single,
-                            CameraLayoutMode::Single => CameraLayoutMode::Pip,
-                        };
+                        self.layout_mode = self.layout_mode.next();
                     }
                     if ui.button("Swap Cams").clicked() {
                         self.swapped_cams = !self.swapped_cams;
@@ -730,15 +745,29 @@ impl eframe::App for GcsApp {
                                 &format!("CAM 2: {} (Drag / 2xClick Swap)", snap.cam2_label),
                                 theme::SEMANTIC_TARGET,
                             );
-                        } else if self.layout_mode == CameraLayoutMode::Split {
+                        } else if self.layout_mode == CameraLayoutMode::SplitH {
                             draw_pill_label(
                                 ui.painter(),
                                 egui::pos2(rect.left() + rect.width() * 0.51, rect.top() + 10.0),
                                 &format!("CAM 2: {}", snap.cam2_label),
                                 theme::SEMANTIC_TARGET,
                             );
+                        } else if self.layout_mode == CameraLayoutMode::SplitV {
+                            draw_pill_label(
+                                ui.painter(),
+                                egui::pos2(rect.left() + 12.0, rect.top() + rect.height() * 0.51 + 6.0),
+                                &format!("CAM 2: {}", snap.cam2_label),
+                                theme::SEMANTIC_TARGET,
+                            );
+                        } else if self.layout_mode == CameraLayoutMode::Focus70_30 {
+                            draw_pill_label(
+                                ui.painter(),
+                                egui::pos2(rect.left() + rect.width() * 0.71, rect.top() + 10.0),
+                                &format!("CAM 2: {}", snap.cam2_label),
+                                theme::SEMANTIC_TARGET,
+                            );
                         }
-                        if self.show_loupe && snap.cam1_frame.is_some() {
+                        if self.show_loupe && snap.cam1_frame.is_some() && self.layout_mode != CameraLayoutMode::Focus70_30 {
                             draw_pill_label(
                                 ui.painter(),
                                 egui::pos2(rect.left() + rect.width() * 0.765, rect.top() + rect.height() * 0.085),
@@ -748,12 +777,21 @@ impl eframe::App for GcsApp {
                         }
 
                         // Sleek Corner-Bracket Detection Boxes
-                        let draw_w = if self.layout_mode == CameraLayoutMode::Split { rect.width() * 0.5 } else { rect.width() };
+                        let draw_w = match self.layout_mode {
+                            CameraLayoutMode::SplitH => rect.width() * 0.5,
+                            CameraLayoutMode::Focus70_30 => rect.width() * 0.7,
+                            _ => rect.width(),
+                        };
+                        let draw_h = if self.layout_mode == CameraLayoutMode::SplitV {
+                            rect.height() * 0.5
+                        } else {
+                            rect.height()
+                        };
                         for b in &snap.detections.boxes {
                             let x0 = rect.left() + b.bbox_norm[0] * draw_w;
-                            let y0 = rect.top() + b.bbox_norm[1] * rect.height();
+                            let y0 = rect.top() + b.bbox_norm[1] * draw_h;
                             let x1 = rect.left() + b.bbox_norm[2] * draw_w;
-                            let y1 = rect.top() + b.bbox_norm[3] * rect.height();
+                            let y1 = rect.top() + b.bbox_norm[3] * draw_h;
                             let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
                             let st = egui::Stroke::new(2.0_f32, theme::SEMANTIC_TARGET);
                             let p = ui.painter();
