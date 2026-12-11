@@ -63,65 +63,27 @@ fn cover_uv(uv: vec2<f32>, box_aspect: f32, tex_dims: vec2<u32>) -> vec2<f32> {
     return clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
 }
 
-fn catmull_weight(x: f32) -> f32 {
-    let ax = abs(x);
-    if (ax < 1.0) {
-        return 1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0;
-    } else if (ax < 2.0) {
-        return -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0;
-    }
-    return 0.0;
-}
-
 fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
-    if (u.upscaler_mode < 0.5 || sharp <= 0.01) {
-        return textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
-    }
-    let fdims = vec2<f32>(max(dims, vec2<u32>(1u)));
-    let texel = 1.0 / fdims;
-
-    // 4-neighbor taps for RCAS & gradient
     let c = textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
+    if (u.upscaler_mode < 0.5 || sharp <= 0.01) {
+        return c;
+    }
+    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
     let n = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
     let s = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
     let e = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
     let w = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
 
+    let luma_w = vec3<f32>(0.299, 0.587, 0.114);
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        // Sub-texel Catmull-Rom 12-tap directional EASU reconstruction
-        let tc = tuv * fdims - 0.5;
-        let base_tc = floor(tc);
-        let f = tc - base_tc;
-        let center_uv = (base_tc + 0.5) * texel;
-
-        let p00 = textureSampleLevel(tex, cam_samp, center_uv, 0.0).rgb;
-        let p10 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
-        let p01 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(0.0, texel.y), 0.0).rgb;
-        let p11 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(texel.x, texel.y), 0.0).rgb;
-
-        let pm10 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
-        let p20 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(2.0 * texel.x, 0.0), 0.0).rgb;
-        let p0m1 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
-        let p02 = textureSampleLevel(tex, cam_samp, center_uv + vec2<f32>(0.0, 2.0 * texel.y), 0.0).rgb;
-
-        let wx0 = catmull_weight(f.x + 1.0);
-        let wx1 = catmull_weight(f.x);
-        let wx2 = catmull_weight(f.x - 1.0);
-        let wx3 = catmull_weight(f.x - 2.0);
-        let wy0 = catmull_weight(f.y + 1.0);
-        let wy1 = catmull_weight(f.y);
-        let wy2 = catmull_weight(f.y - 1.0);
-        let wy3 = catmull_weight(f.y - 2.0);
-
-        let row_x = (pm10 * wx0 + p00 * wx1 + p10 * wx2 + p20 * wx3) / max(wx0 + wx1 + wx2 + wx3, 0.001);
-        let col_y = (p0m1 * wy0 + p00 * wy1 + p01 * wy2 + p02 * wy3) / max(wy0 + wy1 + wy2 + wy3, 0.001);
-        let diag = mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
-        base = clamp(mix(diag, 0.5 * (row_x + col_y), 0.65), min(min(p00, p10), min(p01, p11)), max(max(p00, p10), max(p01, p11)));
+        let gx = abs(dot(e - w, luma_w));
+        let gy = abs(dot(s - n, luma_w));
+        let edge_dir = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
+        let edge_strength = clamp((gx + gy) * 2.2, 0.0, 1.0);
+        base = mix(c, edge_dir, edge_strength * 0.30);
     }
 
-    // Luma-adaptive RCAS: sharpens soft detail while protecting already-crisp edges
-    let luma_w = vec3<f32>(0.299, 0.587, 0.114);
     let local_contrast = abs(dot(n - s, luma_w)) + abs(dot(e - w, luma_w));
     let adaptive = sharp * mix(0.95, 0.45, clamp(local_contrast * 1.5, 0.0, 1.0));
     let mn = min(c, min(min(n, s), min(e, w))) * 0.88;

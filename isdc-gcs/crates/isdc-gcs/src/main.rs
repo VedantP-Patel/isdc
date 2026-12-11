@@ -273,20 +273,14 @@ fn main() -> eframe::Result<()> {
                     .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()))
                     .map(Arc::new);
 
-                let (cam1_label, cam1_frame, cam2_label, cam2_frame) = if !swapped {
-                    (
-                        "PHONE NADIR".to_string(),
-                        phone_frame.or_else(|| laptop_frame.clone()),
-                        "LAPTOP FPV".to_string(),
-                        laptop_frame,
-                    )
-                } else {
-                    (
-                        "LAPTOP FPV".to_string(),
-                        laptop_frame.or_else(|| phone_frame.clone()),
-                        "PHONE NADIR".to_string(),
-                        phone_frame,
-                    )
+                let (cam1_label, cam1_frame, cam2_label, cam2_frame) = match (swapped, phone_frame, laptop_frame) {
+                    (false, Some(pf), Some(lf)) => ("PHONE NADIR".to_string(), Some(pf), "LAPTOP FPV".to_string(), Some(lf)),
+                    (false, Some(pf), None) => ("PHONE NADIR".to_string(), Some(pf), "LAPTOP OFFLINE".to_string(), None),
+                    (false, None, Some(lf)) => ("LAPTOP FPV (Phone Offline)".to_string(), Some(lf), "PHONE OFFLINE".to_string(), None),
+                    (true, Some(pf), Some(lf)) => ("LAPTOP FPV".to_string(), Some(lf), "PHONE NADIR".to_string(), Some(pf)),
+                    (true, None, Some(lf)) => ("LAPTOP FPV".to_string(), Some(lf), "PHONE OFFLINE".to_string(), None),
+                    (true, Some(pf), None) => ("PHONE NADIR (Laptop Offline)".to_string(), Some(pf), "LAPTOP OFFLINE".to_string(), None),
+                    (_, None, None) => ("SIMULATED MARS".to_string(), None, "OFFLINE".to_string(), None),
                 };
 
                 if let Some(ref f) = cam1_frame {

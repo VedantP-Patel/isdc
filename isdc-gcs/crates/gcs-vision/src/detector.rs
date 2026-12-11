@@ -242,7 +242,8 @@ impl LiveDetector {
                 let d_sat = (cell_sat[idx] - bg_s).max(0.0);
                 let sc = d_luma * 1.8 + d_sat * 1.4 + cell_edge[idx] * 0.8;
                 score_grid[idx] = sc;
-                if sc > 0.16 {
+                // Ignore flat uniform walls/ceilings lacking edge detail or color saturation
+                if sc > 0.26 && (cell_edge[idx] > 0.025 || cell_sat[idx] > 0.22) {
                     active[idx] = true;
                 }
             }
@@ -291,7 +292,7 @@ impl LiveDetector {
                     }
                 }
 
-                if cells >= 2 && cells <= (GW * GH) / 3 {
+                if cells >= 4 && cells <= (GW * GH) / 3 {
                     let pad_x = 0.015_f32;
                     let pad_y = 0.015_f32;
                     let bbox = [
