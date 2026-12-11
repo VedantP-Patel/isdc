@@ -1,4 +1,4 @@
-//! Real-Time Object Detector (`stage1_search.onnx` via `tract-onnx` + saliency fallback).
+//! Real-Time Object Detector (`stage1_search.onnx` via `tract-onnx` + NMS + saliency fallback).
 
 use crate::phone_bridge::LiveFrame;
 use gcs_protocol::{DetectionBox, DetectionBoxSet};
@@ -26,6 +26,26 @@ const COCO_LABELS: &[&str] = &[
     "toothbrush",
 ];
 
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    let inter = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    inter / (area_a + area_b - inter).max(1e-6)
+}
+
 impl LiveDetector {
     pub fn load(onnx_path: Option<&Path>) -> Self {
         let model = onnx_path.and_then(|p| {
@@ -46,14 +66,15 @@ impl LiveDetector {
         let t0 = Instant::now();
         if let Some(ref model) = self.model {
             if let Some(boxes) = self.run_yolo(model, frame, camera_id) {
-                return DetectionBoxSet {
-                    frame_id: frame.seq,
-                    inference_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    boxes,
-                };
+                if !boxes.is_empty() {
+                    return DetectionBoxSet {
+                        frame_id: frame.seq,
+                        inference_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                        boxes,
+                    };
+                }
             }
         }
-        // Fast Mars-cone / high-contrast saliency fallback if ONNX model not loaded
         let boxes = self.saliency_fallback(frame, camera_id);
         DetectionBoxSet {
             frame_id: frame.seq,
@@ -82,46 +103,76 @@ impl LiveDetector {
         }
         let num_preds = shape[2];
         let num_classes = shape[1] - 4;
-        let mut boxes = Vec::new();
         let stride = (num_preds / 8400).max(1);
+
+        let mut candidates: Vec<(f32, usize, [f32; 4])> = Vec::new();
         for i in (0..num_preds).step_by(stride) {
             let mut best_c = 0usize;
-            let mut best_score = 0.0f32;
+            let mut best_raw = f32::MIN;
             for c in 0..num_classes {
                 let s = out[[0, 4 + c, i]];
-                if s > best_score {
-                    best_score = s;
+                if s > best_raw {
+                    best_raw = s;
                     best_c = c;
                 }
             }
-            if best_score > 0.38 {
-                let cx = out[[0, 0, i]] / 640.0;
-                let cy = out[[0, 1, i]] / 640.0;
-                let w = out[[0, 2, i]] / 640.0;
-                let h = out[[0, 3, i]] / 640.0;
-                let label = COCO_LABELS.get(best_c).copied().unwrap_or("target");
-                boxes.push(DetectionBox {
-                    id: boxes.len() as u32 + 1,
-                    camera_id,
-                    label: label.to_string(),
-                    confidence: best_score.clamp(0.0, 0.99),
-                    bbox_norm: [
-                        (cx - w * 0.5).clamp(0.0, 1.0),
-                        (cy - h * 0.5).clamp(0.0, 1.0),
-                        (cx + w * 0.5).clamp(0.0, 1.0),
-                        (cy + h * 0.5).clamp(0.0, 1.0),
-                    ],
-                });
-                if boxes.len() >= 6 {
-                    break;
-                }
+            // Handle both probability-space [0,1] and raw logit outputs cleanly
+            let score = if (0.0..=1.0).contains(&best_raw) {
+                best_raw
+            } else {
+                sigmoid(best_raw)
+            };
+            if score < 0.45 {
+                continue;
+            }
+
+            let raw_cx = out[[0, 0, i]];
+            let raw_cy = out[[0, 1, i]];
+            let raw_w = out[[0, 2, i]];
+            let raw_h = out[[0, 3, i]];
+            let scale = if raw_w > 2.0 || raw_h > 2.0 { 640.0 } else { 1.0 };
+            let cx = raw_cx / scale;
+            let cy = raw_cy / scale;
+            let w = raw_w / scale;
+            let h = raw_h / scale;
+
+            // Reject degenerate 0x0 or full-frame noise boxes
+            if !(0.03..=0.90).contains(&w) || !(0.03..=0.90).contains(&h) {
+                continue;
+            }
+            let x0 = (cx - w * 0.5).clamp(0.0, 1.0);
+            let y0 = (cy - h * 0.5).clamp(0.0, 1.0);
+            let x1 = (cx + w * 0.5).clamp(0.0, 1.0);
+            let y1 = (cy + h * 0.5).clamp(0.0, 1.0);
+            if x1 - x0 < 0.03 || y1 - y0 < 0.03 {
+                continue;
+            }
+            candidates.push((score, best_c, [x0, y0, x1, y1]));
+        }
+
+        // Greedy IoU Non-Maximum Suppression (NMS)
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut kept = Vec::new();
+        for (score, cls_idx, bbox) in candidates {
+            if kept.iter().any(|k: &DetectionBox| iou(k.bbox_norm, bbox) > 0.45) {
+                continue;
+            }
+            let label = COCO_LABELS.get(cls_idx).copied().unwrap_or("target");
+            kept.push(DetectionBox {
+                id: kept.len() as u32 + 1,
+                camera_id,
+                label: label.to_string(),
+                confidence: score.clamp(0.0, 0.99),
+                bbox_norm: bbox,
+            });
+            if kept.len() >= 5 {
+                break;
             }
         }
-        Some(boxes)
+        Some(kept)
     }
 
     fn saliency_fallback(&self, frame: &LiveFrame, camera_id: u8) -> Vec<DetectionBox> {
-        // Scan 8x8 grid for high-saturation orange/yellow/cyan competition targets
         let w = frame.width as usize;
         let h = frame.height as usize;
         if w < 16 || h < 16 || frame.rgba.len() < w * h * 4 {
@@ -129,8 +180,8 @@ impl LiveDetector {
         }
         let mut best_score = 0.0f32;
         let mut best_cell = (0usize, 0usize);
-        for gy in 0..8 {
-            for gx in 0..8 {
+        for gy in 1..7 {
+            for gx in 1..7 {
                 let px = (gx * w / 8) + (w / 16);
                 let py = (gy * h / 8) + (h / 16);
                 let off = (py * w + px) * 4;
@@ -146,7 +197,7 @@ impl LiveDetector {
                 }
             }
         }
-        if best_score > 0.42 {
+        if best_score > 0.45 {
             let x0 = best_cell.0 as f32 / 8.0;
             let y0 = best_cell.1 as f32 / 8.0;
             vec![DetectionBox {

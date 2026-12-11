@@ -1,4 +1,4 @@
-// WGPU Shader Pass: Live Camera / Mars Terrain + RCAS Sharpening + 4x Target Loupe + SDF Vector HUD
+// WGPU Shader Pass: Simultaneous Dual-Camera (PiP / Split / Single) + Aspect-Preserving RCAS + 4x Loupe + Tactical SDF HUD
 
 struct HudUniforms {
     time_sec: f32,
@@ -10,16 +10,20 @@ struct HudUniforms {
     reticle_dy_norm: f32,
     rcas_sharpness: f32,
     loupe_roi: vec4<f32>, // [x0, y0, x1, y1]
-    target_box: vec4<f32>,
     show_loupe: f32,
-    alert_level: f32, // 0 = safe, 1 = amber, 2 = red critical
-    has_live_video: f32,
+    alert_level: f32,     // 0 = safe, 1 = amber, 2 = red critical
+    has_cam1: f32,
+    has_cam2: f32,
+    layout_mode: f32,     // 0 = PiP, 1 = Split 50/50, 2 = Single
+    _pad0: f32,
     _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: HudUniforms;
-@group(0) @binding(1) var cam_tex: texture_2d<f32>;
-@group(0) @binding(2) var cam_samp: sampler;
+@group(0) @binding(1) var cam1_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam2_tex: texture_2d<f32>;
+@group(0) @binding(3) var cam_samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -36,28 +40,60 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-fn terrain_sample(uv: vec2<f32>, t: f32) -> vec3<f32> {
-    if (u.has_live_video > 0.5) {
-        return textureSampleLevel(cam_tex, cam_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-    }
+fn mars_fallback(uv: vec2<f32>, t: f32) -> vec3<f32> {
     let p = (uv - 0.5) * vec2<f32>(3.2, 1.8) + vec2<f32>(t * 0.03, t * 0.015);
     let n1 = sin(p.x * 12.0 + cos(p.y * 9.0)) * 0.5 + 0.5;
     let n2 = cos(p.x * 31.0 - p.y * 27.0) * 0.5 + 0.5;
-    let base = vec3<f32>(0.22, 0.11, 0.08) + vec3<f32>(0.10, 0.05, 0.03) * (n1 * 0.7 + n2 * 0.3);
-    let d_pad = length(uv - vec2<f32>(0.50 + sin(t * 0.45) * 0.08, 0.50));
-    let pad = smoothstep(0.055, 0.048, d_pad);
-    return mix(base, vec3<f32>(0.88, 0.44, 0.14), pad * 0.85);
+    return vec3<f32>(0.14, 0.09, 0.08) + vec3<f32>(0.08, 0.04, 0.03) * (n1 * 0.7 + n2 * 0.3);
 }
 
-fn rcas_sharpen(uv: vec2<f32>, t: f32, sharp: f32) -> vec3<f32> {
-    let texel = vec2<f32>(1.0 / max(u.width, 1.0), 1.0 / max(u.height, 1.0));
-    let c = terrain_sample(uv, t);
-    let n = terrain_sample(uv + vec2<f32>(0.0, -texel.y), t);
-    let s = terrain_sample(uv + vec2<f32>(0.0, texel.y), t);
-    let e = terrain_sample(uv + vec2<f32>(texel.x, 0.0), t);
-    let w = terrain_sample(uv + vec2<f32>(-texel.x, 0.0), t);
+fn cover_uv(uv: vec2<f32>, box_aspect: f32, tex_dims: vec2<u32>) -> vec2<f32> {
+    let tex_aspect = f32(max(tex_dims.x, 1u)) / f32(max(tex_dims.y, 1u));
+    var out_uv = uv;
+    if (box_aspect > tex_aspect) {
+        let scale = tex_aspect / box_aspect;
+        out_uv.y = (uv.y - 0.5) * scale + 0.5;
+    } else {
+        let scale = box_aspect / tex_aspect;
+        out_uv.x = (uv.x - 0.5) * scale + 0.5;
+    }
+    return clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+}
+
+fn sample_cam1_rcas(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
+    if (u.has_cam1 < 0.5) {
+        return mars_fallback(uv, u.time_sec);
+    }
+    let dims = textureDimensions(cam1_tex);
+    let tuv = cover_uv(uv, box_aspect, dims);
+    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
+    let c = textureSampleLevel(cam1_tex, cam_samp, tuv, 0.0).rgb;
+    let n = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
+    let s = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
+    let e = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
+    let w = textureSampleLevel(cam1_tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
+    let mn = min(c, min(min(n, s), min(e, w)));
+    let mx = max(c, max(max(n, s), max(e, w)));
     let high_pass = c * 4.0 - (n + s + e + w);
-    return clamp(c + high_pass * (sharp * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(c + high_pass * (sharp * 0.22), mn, mx);
+}
+
+fn sample_cam2_rcas(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
+    if (u.has_cam2 < 0.5) {
+        return vec3<f32>(0.06, 0.08, 0.11);
+    }
+    let dims = textureDimensions(cam2_tex);
+    let tuv = cover_uv(uv, box_aspect, dims);
+    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
+    let c = textureSampleLevel(cam2_tex, cam_samp, tuv, 0.0).rgb;
+    let n = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(0.0, -texel.y), 0.0).rgb;
+    let s = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(0.0, texel.y), 0.0).rgb;
+    let e = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
+    let w = textureSampleLevel(cam2_tex, cam_samp, tuv + vec2<f32>(-texel.x, 0.0), 0.0).rgb;
+    let mn = min(c, min(min(n, s), min(e, w)));
+    let mx = max(c, max(max(n, s), max(e, w)));
+    let high_pass = c * 4.0 - (n + s + e + w);
+    return clamp(c + high_pass * (sharp * 0.22), mn, mx);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -71,45 +107,98 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let aspect = u.width / max(u.height, 1.0);
-    var col = rcas_sharpen(uv, u.time_sec, u.rcas_sharpness);
+    var col = vec3<f32>(0.04, 0.06, 0.08);
 
-    // 4x Auto-Zoom Target Loupe (top-right PiP inset)
-    if (u.show_loupe > 0.5) {
-        let pip_min = vec2<f32>(0.74, 0.12);
-        let pip_max = vec2<f32>(0.97, 0.42);
-        if (all(uv >= pip_min) && all(uv <= pip_max)) {
-            let local_uv = (uv - pip_min) / (pip_max - pip_min);
+    if (u.layout_mode > 0.5 && u.layout_mode < 1.5) {
+        // Split 50/50 Dual-Camera
+        if (uv.x < 0.499) {
+            let luv = vec2<f32>(uv.x * 2.0, uv.y);
+            col = sample_cam1_rcas(luv, aspect * 0.5, u.rcas_sharpness);
+        } else if (uv.x > 0.501) {
+            let ruv = vec2<f32>((uv.x - 0.5) * 2.0, uv.y);
+            col = sample_cam2_rcas(ruv, aspect * 0.5, u.rcas_sharpness);
+        } else {
+            col = vec3<f32>(0.22, 0.74, 0.97);
+        }
+    } else {
+        // Primary Full-Bleed
+        col = sample_cam1_rcas(uv, aspect, u.rcas_sharpness);
+
+        // Secondary Camera PiP (Bottom-Left)
+        if (u.layout_mode < 0.5 && u.has_cam2 > 0.5) {
+            let pip_min = vec2<f32>(0.018, 0.69);
+            let pip_max = vec2<f32>(0.278, 0.97);
+            if (all(uv >= pip_min) && all(uv <= pip_max)) {
+                let local_uv = (uv - pip_min) / (pip_max - pip_min);
+                let pip_aspect = aspect * ((pip_max.x - pip_min.x) / (pip_max.y - pip_min.y));
+                col = sample_cam2_rcas(local_uv, pip_aspect, u.rcas_sharpness);
+                let border = min(min(uv.x - pip_min.x, pip_max.x - uv.x), min(uv.y - pip_min.y, pip_max.y - uv.y));
+                if (border < 0.0022) {
+                    col = vec3<f32>(0.22, 0.74, 0.97);
+                }
+            }
+        }
+    }
+
+    // 4x Auto-Zoom Target Loupe (Top-Right)
+    if (u.show_loupe > 0.5 && u.has_cam1 > 0.5) {
+        let l_min = vec2<f32>(0.76, 0.08);
+        let l_max = vec2<f32>(0.98, 0.36);
+        if (all(uv >= l_min) && all(uv <= l_max)) {
+            let local_uv = (uv - l_min) / (l_max - l_min);
             let roi_uv = mix(u.loupe_roi.xy, u.loupe_roi.zw, local_uv);
-            col = rcas_sharpen(roi_uv, u.time_sec, u.rcas_sharpness * 1.35);
-            let border = min(min(uv.x - pip_min.x, pip_max.x - uv.x), min(uv.y - pip_min.y, pip_max.y - uv.y));
-            if (border < 0.003) {
+            col = sample_cam1_rcas(roi_uv, aspect, u.rcas_sharpness * 1.4);
+            let border = min(min(uv.x - l_min.x, l_max.x - uv.x), min(uv.y - l_min.y, l_max.y - uv.y));
+            if (border < 0.0022) {
                 col = vec3<f32>(0.13, 0.83, 0.93);
             }
         }
     }
 
-    // SDF Artificial Horizon & Drift-Compensated 30cm Drop Reticle
+    // Tactical SDF Artificial Horizon + Center Boresight + Pitch Ticks
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
     let c_r = cos(u.roll_rad);
     let s_r = sin(u.roll_rad);
-    let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.45);
-    let d_horizon = min(
-        sd_segment(rp, vec2<f32>(-0.24, 0.0), vec2<f32>(-0.07, 0.0)),
-        sd_segment(rp, vec2<f32>(0.07, 0.0), vec2<f32>(0.24, 0.0))
+    let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.35);
+
+    let d_h = min(
+        sd_segment(rp, vec2<f32>(-0.22, 0.0), vec2<f32>(-0.06, 0.0)),
+        sd_segment(rp, vec2<f32>(0.06, 0.0), vec2<f32>(0.22, 0.0))
     );
-    let horizon_alpha = 1.0 - smoothstep(0.0015, 0.0035, d_horizon);
-    col = mix(col, vec3<f32>(0.06, 0.73, 0.51), horizon_alpha * 0.9);
+    let d_p1 = min(
+        sd_segment(rp, vec2<f32>(-0.10, 0.08), vec2<f32>(-0.04, 0.08)),
+        sd_segment(rp, vec2<f32>(0.04, 0.08), vec2<f32>(0.10, 0.08))
+    );
+    let d_p2 = min(
+        sd_segment(rp, vec2<f32>(-0.10, -0.08), vec2<f32>(-0.04, -0.08)),
+        sd_segment(rp, vec2<f32>(0.04, -0.08), vec2<f32>(0.10, -0.08))
+    );
+    let d_hud = min(d_h, min(d_p1, d_p2));
+    let hud_a = 1.0 - smoothstep(0.0012, 0.0028, d_hud);
+    col = mix(col, vec3<f32>(0.06, 0.82, 0.55), hud_a * 0.88);
 
-    // 30 cm Drop Reticle (amber ring)
-    let drop_center = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
-    let d_ring = abs(length(p - drop_center) - 0.048);
-    let ring_alpha = 1.0 - smoothstep(0.0015, 0.0035, d_ring);
-    col = mix(col, vec3<f32>(0.96, 0.62, 0.04), ring_alpha * 0.95);
+    // Fixed Center Boresight Chevron
+    let d_bore = min(
+        sd_segment(p, vec2<f32>(-0.025, 0.015), vec2<f32>(0.0, 0.0)),
+        sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.025, 0.015))
+    );
+    let bore_a = 1.0 - smoothstep(0.0012, 0.0028, d_bore);
+    col = mix(col, vec3<f32>(0.95, 0.97, 1.0), bore_a * 0.92);
 
-    // Edge-only progressive warning glow (never obscures FPV center)
+    // Wind-Compensated 30 cm Drop Reticle + Crosshair Ticks
+    let dc = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
+    let d_ring = abs(length(p - dc) - 0.042);
+    let d_rtick = min(
+        sd_segment(p - dc, vec2<f32>(-0.056, 0.0), vec2<f32>(-0.032, 0.0)),
+        sd_segment(p - dc, vec2<f32>(0.032, 0.0), vec2<f32>(0.056, 0.0))
+    );
+    let ret_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick));
+    col = mix(col, vec3<f32>(0.96, 0.62, 0.04), ret_a * 0.92);
+
+    // Progressive Edge-Only Warning Pulse
     if (u.alert_level > 0.5) {
         let edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-        let edge_mask = 1.0 - smoothstep(0.0, 0.045, edge_dist);
+        let edge_mask = 1.0 - smoothstep(0.0, 0.04, edge_dist);
         let pulse = 0.5 + 0.5 * sin(u.time_sec * 12.56);
         let alert_col = select(vec3<f32>(0.96, 0.62, 0.04), vec3<f32>(0.94, 0.27, 0.27), u.alert_level > 1.5);
         col = mix(col, alert_col, edge_mask * (0.25 + 0.45 * pulse));

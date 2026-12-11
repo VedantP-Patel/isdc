@@ -64,7 +64,7 @@ const PHONE_HTML: &str = r#"<!doctype html>
   <button id="btn">START PHONE CAMERA &amp; ALL SENSORS</button>
   <div id="stats">Status: Ready (USB/Wi-Fi)</div>
   <video id="vid" autoplay playsinline muted></video>
-  <canvas id="cvs" width="640" height="480" style="display:none"></canvas>
+  <canvas id="cvs" width="1280" height="720" style="display:none"></canvas>
 <script>
 const btn = document.getElementById('btn');
 const stats = document.getElementById('stats');
@@ -107,23 +107,36 @@ btn.onclick = async () => {
   }
 
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: 640, height: 480 }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: false
+    });
     vid.srcObject = stream;
+    const sendVideoFrame = () => {
+      if (ws.readyState === 1 && vid.readyState >= 2) {
+        const vw = vid.videoWidth || 1280;
+        const vh = vid.videoHeight || 720;
+        if (cvs.width !== vw || cvs.height !== vh) { cvs.width = vw; cvs.height = vh; }
+        ctx.drawImage(vid, 0, 0, vw, vh);
+        cvs.toBlob(blob => {
+          if (blob && ws.readyState === 1) blob.arrayBuffer().then(b => ws.send(b));
+          if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
+          else setTimeout(sendVideoFrame, 33);
+        }, 'image/jpeg', 0.85);
+      } else {
+        setTimeout(sendVideoFrame, 33);
+      }
+    };
+    if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
+    else setTimeout(sendVideoFrame, 33);
   } catch (err) { stats.innerText = "Cam err: " + err; }
 
   setInterval(() => {
     if (ws.readyState === 1) {
       ws.send(JSON.stringify(sensor));
-      stats.innerText = `R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} Y:${sensor.yaw_deg.toFixed(1)} | Acc:(${sensor.ax.toFixed(1)},${sensor.ay.toFixed(1)},${sensor.az.toFixed(1)}) | Bat:${sensor.battery_pct ?? '--'}%`;
+      stats.innerText = `720p | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} Y:${sensor.yaw_deg.toFixed(1)} | Acc:(${sensor.ax.toFixed(1)},${sensor.ay.toFixed(1)},${sensor.az.toFixed(1)}) | Bat:${sensor.battery_pct ?? '--'}%`;
     }
   }, 20);
-
-  setInterval(() => {
-    if (ws.readyState === 1 && vid.readyState >= 2) {
-      ctx.drawImage(vid, 0, 0, 640, 480);
-      cvs.toBlob(blob => { if (blob) blob.arrayBuffer().then(b => ws.send(b)); }, 'image/jpeg', 0.65);
-    }
-  }, 50);
 };
 </script>
 </body>

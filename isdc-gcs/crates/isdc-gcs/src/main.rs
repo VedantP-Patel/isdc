@@ -12,11 +12,11 @@ use gcs_scheduler::{compute_assignments, query_system_power};
 use gcs_ui::{GcsApp, HudSnapshot};
 use gcs_vision::camera::spawn_laptop_webcam;
 use gcs_vision::detector::LiveDetector;
-use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge};
+use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge, LiveFrame};
 use gcs_vision::simulated_detections;
 use mimalloc::MiMalloc;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use triple_buffer::TripleBuffer;
 
@@ -39,7 +39,7 @@ struct Cli {
     power_profile: CliPowerProfile,
     #[arg(long)]
     simulate: bool,
-    /// Enable USB Phone Bridge (adb reverse tcp:8088) + Laptop Webcam + Live ONNX Detection
+    /// Enable USB Phone Bridge (adb reverse tcp:8088) + Laptop Webcam + Async ONNX Detection
     #[arg(long)]
     phone_bridge: bool,
 }
@@ -91,14 +91,16 @@ fn main() -> eframe::Result<()> {
             local_power_profile: initial_power,
             panel_hz: 144,
             peer_lost_banner: None,
-            active_camera_label: "SIMULATED MARS".to_string(),
-            live_frame: None,
+            cam1_label: "SIMULATED MARS".to_string(),
+            cam2_label: "OFFLINE".to_string(),
+            cam1_frame: None,
+            cam2_frame: None,
         }
     };
 
     let (mut buf_tx, buf_rx) = TripleBuffer::new(&initial_snapshot).split();
     let (pwr_tx, pwr_rx) = std::sync::mpsc::channel::<PowerProfile>();
-    let (cam_tx, cam_rx) = std::sync::mpsc::channel::<u8>();
+    let (swap_tx, swap_rx) = std::sync::mpsc::channel::<bool>();
 
     let phone_state = if cli.phone_bridge {
         let st = spawn_phone_bridge(8088);
@@ -113,30 +115,62 @@ fn main() -> eframe::Result<()> {
         None
     };
 
+    // Shared slots for decoupled async AI inference (never blocks 60fps video!)
+    let ai_input_frame: Arc<Mutex<Option<(u8, Arc<LiveFrame>)>>> = Arc::new(Mutex::new(None));
+    let ai_output_boxes: Arc<Mutex<DetectionBoxSet>> = Arc::new(Mutex::new(DetectionBoxSet {
+        frame_id: 0,
+        inference_ms: 0.0,
+        boxes: Vec::new(),
+    }));
+
+    if cli.phone_bridge {
+        let ai_in = Arc::clone(&ai_input_frame);
+        let ai_out = Arc::clone(&ai_output_boxes);
+        std::thread::Builder::new()
+            .name("gcs-ai-detector".to_string())
+            .spawn(move || {
+                let onnx_path = [
+                    Path::new("../models/stage1_search.onnx"),
+                    Path::new("models/stage1_search.onnx"),
+                ]
+                .into_iter()
+                .find(|p| p.exists());
+                let detector = LiveDetector::load(onnx_path);
+                let mut last_seq = 0u64;
+                loop {
+                    let next_item = ai_in.lock().ok().and_then(|g| g.clone());
+                    if let Some((cam_id, frame)) = next_item {
+                        if frame.seq != last_seq {
+                            last_seq = frame.seq;
+                            let res = detector.detect(&frame, cam_id);
+                            if let Ok(mut out) = ai_out.lock() {
+                                *out = res;
+                            }
+                        }
+                    }
+                    // Pace AI to ~8 Hz so CPU stays cool and video stays silky smooth
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            })
+            .ok();
+    }
+
     std::thread::Builder::new()
         .name("gcs-mesh-loop".to_string())
         .spawn(move || {
             let mut mesh = MeshTransport::new(local_node_id, MESH_PORT);
             let mut power_profile = initial_power;
-            let mut selected_cam: u8 = 1;
+            let mut swapped = false;
             let start = Instant::now();
             let mut frame_id = 0u64;
             let mut last_beacon = Instant::now() - Duration::from_secs(1);
-
-            let onnx_path = [
-                Path::new("../models/stage1_search.onnx"),
-                Path::new("models/stage1_search.onnx"),
-            ]
-            .into_iter()
-            .find(|p| p.exists());
-            let detector = LiveDetector::load(onnx_path);
 
             loop {
                 while let Ok(p) = pwr_rx.try_recv() {
                     power_profile = p;
                 }
-                while let Ok(c) = cam_rx.try_recv() {
-                    selected_cam = c;
+                while let Ok(s) = swap_rx.try_recv() {
+                    swapped = s;
                 }
                 let sys_pwr = query_system_power();
                 let local_node = NodeCapabilityBeacon {
@@ -180,7 +214,6 @@ fn main() -> eframe::Result<()> {
                     telem.vx_mps = (t * 0.5).sin() * 1.8;
                 }
 
-                // Ingest all phone sensors (IMU, accel/vibration, GPS, battery)
                 if let Some(ref ps) = phone_state {
                     if let Ok(guard) = ps.latest_sensors.lock() {
                         if let Some(ref s) = *guard {
@@ -203,24 +236,43 @@ fn main() -> eframe::Result<()> {
                     }
                 }
 
-                // Select live frame from Phone (Cam 1) or Laptop Webcam (Cam 0)
                 let phone_frame = phone_state
                     .as_ref()
-                    .and_then(|ps| ps.latest_frame.lock().ok().and_then(|g| g.clone()));
+                    .and_then(|ps| ps.latest_frame.lock().ok().and_then(|g| g.clone()))
+                    .map(Arc::new);
                 let laptop_frame = laptop_cam
                     .as_ref()
-                    .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()));
+                    .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()))
+                    .map(Arc::new);
 
-                let (active_label, chosen_frame) = match (selected_cam, phone_frame, laptop_frame) {
-                    (1, Some(pf), _) => ("PHONE CAM + SENSORS".to_string(), Some(Arc::new(pf))),
-                    (0, _, Some(lf)) => ("LAPTOP WEBCAM".to_string(), Some(Arc::new(lf))),
-                    (_, Some(pf), _) => ("PHONE CAM + SENSORS".to_string(), Some(Arc::new(pf))),
-                    (_, _, Some(lf)) => ("LAPTOP WEBCAM".to_string(), Some(Arc::new(lf))),
-                    _ => ("SIMULATED MARS".to_string(), None),
+                let (cam1_label, cam1_frame, cam2_label, cam2_frame) = if !swapped {
+                    (
+                        "PHONE NADIR".to_string(),
+                        phone_frame.or_else(|| laptop_frame.clone()),
+                        "LAPTOP FPV".to_string(),
+                        laptop_frame,
+                    )
+                } else {
+                    (
+                        "LAPTOP FPV".to_string(),
+                        laptop_frame.or_else(|| phone_frame.clone()),
+                        "PHONE NADIR".to_string(),
+                        phone_frame,
+                    )
                 };
 
-                let detections: DetectionBoxSet = if let Some(ref f) = chosen_frame {
-                    detector.detect(f, selected_cam)
+                if let Some(ref f) = cam1_frame {
+                    if let Ok(mut slot) = ai_input_frame.lock() {
+                        *slot = Some((0, Arc::clone(f)));
+                    }
+                }
+
+                let detections = if cli.phone_bridge {
+                    ai_output_boxes.lock().map(|g| g.clone()).unwrap_or_else(|_| DetectionBoxSet {
+                        frame_id,
+                        inference_ms: 0.0,
+                        boxes: Vec::new(),
+                    })
                 } else {
                     simulated_detections(frame_id, t)
                 };
@@ -239,8 +291,10 @@ fn main() -> eframe::Result<()> {
                     local_power_profile: power_profile,
                     panel_hz: 144,
                     peer_lost_banner: None,
-                    active_camera_label: active_label,
-                    live_frame: chosen_frame,
+                    cam1_label,
+                    cam2_label,
+                    cam1_frame,
+                    cam2_frame,
                 });
                 frame_id += 1;
                 std::thread::sleep(Duration::from_millis(16));
@@ -264,6 +318,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ISDC 2027 Elastic Mesh GCS",
         native_options,
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, cam_tx)))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, swap_tx)))),
     )
 }

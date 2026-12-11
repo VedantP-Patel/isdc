@@ -1,4 +1,4 @@
-//! Layer 5 (UI): Adaptive 30-240 Hz WGPU/egui Tactical Cockpit (`gcs-ui`)
+//! Layer 5 (UI): Adaptive Dual-Camera WGPU/egui Tactical Cockpit (`gcs-ui`)
 
 pub mod anim;
 pub mod theme;
@@ -18,6 +18,30 @@ use std::sync::Arc;
 use std::time::Instant;
 use triple_buffer::Output;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CameraLayoutMode {
+    Pip,
+    Split,
+    Single,
+}
+
+impl CameraLayoutMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CameraLayoutMode::Pip => "PiP",
+            CameraLayoutMode::Split => "Split",
+            CameraLayoutMode::Single => "Single",
+        }
+    }
+    pub fn as_f32(self) -> f32 {
+        match self {
+            CameraLayoutMode::Pip => 0.0,
+            CameraLayoutMode::Split => 1.0,
+            CameraLayoutMode::Single => 2.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HudSnapshot {
     pub telemetry: NormalizedTelemetry,
@@ -29,8 +53,10 @@ pub struct HudSnapshot {
     pub local_power_profile: PowerProfile,
     pub panel_hz: u16,
     pub peer_lost_banner: Option<String>,
-    pub active_camera_label: String,
-    pub live_frame: Option<Arc<LiveFrame>>,
+    pub cam1_label: String,
+    pub cam2_label: String,
+    pub cam1_frame: Option<Arc<LiveFrame>>,
+    pub cam2_frame: Option<Arc<LiveFrame>>,
 }
 
 #[repr(C)]
@@ -45,11 +71,14 @@ struct HudShaderUniforms {
     reticle_dy_norm: f32,
     rcas_sharpness: f32,
     loupe_roi: [f32; 4],
-    target_box: [f32; 4],
     show_loupe: f32,
     alert_level: f32,
-    has_live_video: f32,
+    has_cam1: f32,
+    has_cam2: f32,
+    layout_mode: f32,
+    _pad0: f32,
     _pad1: f32,
+    _pad2: f32,
 }
 
 struct HudShaderResources {
@@ -58,15 +87,18 @@ struct HudShaderResources {
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    cam_tex: wgpu::Texture,
-    cam_size: (u32, u32),
-    last_seq: u64,
+    cam1_tex: wgpu::Texture,
+    cam1_size: (u32, u32),
+    cam1_seq: u64,
+    cam2_tex: wgpu::Texture,
+    cam2_size: (u32, u32),
+    cam2_seq: u64,
 }
 
 impl HudShaderResources {
     fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ISDC HUD WGSL Shader"),
+            label: Some("ISDC Dual-Cam HUD Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hud_pipeline.wgsl").into()),
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -81,7 +113,8 @@ impl HudShaderResources {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let cam_tex = Self::create_cam_texture(device, 4, 4);
+        let cam1_tex = Self::create_cam_texture(device, 4, 4, "Cam1");
+        let cam2_tex = Self::create_cam_texture(device, 4, 4, "Cam2");
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("HUD BGL"),
             entries: &[
@@ -108,12 +141,22 @@ impl HudShaderResources {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
-        let bind_group = Self::create_bind_group(device, &bgl, &uniform_buffer, &cam_tex, &sampler);
+        let bind_group = Self::create_bind_group(device, &bgl, &uniform_buffer, &cam1_tex, &cam2_tex, &sampler);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HUD Pipeline Layout"),
             bind_group_layouts: &[&bgl],
@@ -150,15 +193,18 @@ impl HudShaderResources {
             bind_group,
             uniform_buffer,
             sampler,
-            cam_tex,
-            cam_size: (4, 4),
-            last_seq: 0,
+            cam1_tex,
+            cam1_size: (4, 4),
+            cam1_seq: 0,
+            cam2_tex,
+            cam2_size: (4, 4),
+            cam2_seq: 0,
         }
     }
 
-    fn create_cam_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    fn create_cam_texture(device: &wgpu::Device, width: u32, height: u32, label: &str) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Live Camera Frame"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: width.max(1),
                 height: height.max(1),
@@ -177,26 +223,20 @@ impl HudShaderResources {
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
-        cam_tex: &wgpu::Texture,
+        cam1_tex: &wgpu::Texture,
+        cam2_tex: &wgpu::Texture,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        let view = cam_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let v1 = cam1_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let v2 = cam2_tex.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("HUD BG"),
             layout: bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&v1) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&v2) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         })
     }
@@ -212,7 +252,7 @@ enum ActiveTab {
 pub struct GcsApp {
     rx: Output<HudSnapshot>,
     power_override_tx: std::sync::mpsc::Sender<PowerProfile>,
-    cam_switch_tx: std::sync::mpsc::Sender<u8>,
+    cam_swap_tx: std::sync::mpsc::Sender<bool>,
     start_time: Instant,
     last_frame: Instant,
     roll_spring: SpringF32,
@@ -222,8 +262,10 @@ pub struct GcsApp {
     mission: MissionAssistantState,
     vision_cfg: VisionPipelineConfig,
     active_tab: ActiveTab,
+    layout_mode: CameraLayoutMode,
+    swapped_cams: bool,
+    show_loupe: bool,
     fps_ema: f32,
-    selected_cam: u8,
 }
 
 impl GcsApp {
@@ -231,20 +273,17 @@ impl GcsApp {
         cc: &eframe::CreationContext<'_>,
         rx: Output<HudSnapshot>,
         power_override_tx: std::sync::mpsc::Sender<PowerProfile>,
-        cam_switch_tx: std::sync::mpsc::Sender<u8>,
+        cam_swap_tx: std::sync::mpsc::Sender<bool>,
     ) -> Self {
         theme::apply_tactical_theme(&cc.egui_ctx);
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             let res = HudShaderResources::new(&rs.device, rs.target_format);
-            rs.renderer
-                .write()
-                .callback_resources
-                .insert(res);
+            rs.renderer.write().callback_resources.insert(res);
         }
         Self {
             rx,
             power_override_tx,
-            cam_switch_tx,
+            cam_swap_tx,
             start_time: Instant::now(),
             last_frame: Instant::now(),
             roll_spring: SpringF32::new(0.0),
@@ -254,8 +293,10 @@ impl GcsApp {
             mission: MissionAssistantState::default(),
             vision_cfg: VisionPipelineConfig::default(),
             active_tab: ActiveTab::FlightHud,
+            layout_mode: CameraLayoutMode::Pip,
+            swapped_cams: false,
+            show_loupe: true,
             fps_ema: 60.0,
-            selected_cam: 1,
         }
     }
 }
@@ -263,9 +304,9 @@ impl GcsApp {
 impl eframe::App for GcsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().max(0.0005);
+        let dt = (now - self.last_frame).as_secs_f32().max(0.001);
         self.last_frame = now;
-        self.fps_ema = self.fps_ema * 0.92 + (1.0 / dt) * 0.08;
+        self.fps_ema = self.fps_ema * 0.90 + (1.0 / dt) * 0.10;
 
         let snap = self.rx.read().clone();
         let reduced_motion = snap.local_power_profile == PowerProfile::Eco;
@@ -292,194 +333,317 @@ impl eframe::App for GcsApp {
         let rx_norm = self.reticle_x_spring.step((dx_m * 0.04).clamp(-0.35, 0.35), dt, 16.0, reduced_motion);
         let ry_norm = self.reticle_y_spring.step((dy_m * 0.04).clamp(-0.35, 0.35), dt, 16.0, reduced_motion);
 
-        egui::TopBottomPanel::top("top_cockpit_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("ISDC-GCS");
-                ui.separator();
+        // Tactical Top Command Bar
+        egui::TopBottomPanel::top("top_cockpit_bar")
+            .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12.0, 7.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::TEXT_PRIMARY, egui::RichText::new("ISDC-GCS").strong().size(14.0));
+                    ui.separator();
 
-                let agl = snap.telemetry.agl_ft;
-                let (agl_col, agl_tag) = if agl >= 25.0 {
-                    (theme::SEMANTIC_CRIT, "CEILING EXCEEDED!")
-                } else if agl >= 22.0 {
-                    (theme::SEMANTIC_WARN, "CEILING WARN")
-                } else {
-                    (theme::SEMANTIC_SAFE, "AGL OK")
-                };
-                ui.colored_label(
-                    agl_col,
-                    egui::RichText::new(format!("AGL {agl:04.1} FT [{agl_tag}]"))
-                        .monospace()
-                        .strong(),
-                );
-                ui.separator();
-
-                ui.colored_label(
-                    theme::SEMANTIC_MESH,
-                    format!("{} | {} | {:.0} FPS", snap.assignments.local_role.label(), snap.active_camera_label, self.fps_ema),
-                );
-                ui.separator();
-
-                if ui.button(format!("PWR: {} (F9)", snap.local_power_profile.label())).clicked() {
-                    let next = match snap.local_power_profile {
-                        PowerProfile::CompetitionMax => PowerProfile::Auto,
-                        PowerProfile::Auto => PowerProfile::Eco,
-                        PowerProfile::Eco => PowerProfile::CompetitionMax,
+                    let agl = snap.telemetry.agl_ft;
+                    let (agl_col, agl_tag) = if agl >= 25.0 {
+                        (theme::SEMANTIC_CRIT, "CEILING!")
+                    } else if agl >= 22.0 {
+                        (theme::SEMANTIC_WARN, "WARN")
+                    } else {
+                        (theme::SEMANTIC_SAFE, "OK")
                     };
-                    let _ = self.power_override_tx.send(next);
-                }
+                    ui.colored_label(
+                        agl_col,
+                        egui::RichText::new(format!("AGL {agl:04.1} FT [{agl_tag}]")).monospace().strong(),
+                    );
+                    ui.separator();
 
-                if ui.button(if self.selected_cam == 1 { "CAM: PHONE/NADIR" } else { "CAM: LAPTOP/FPV" }).clicked() {
-                    self.selected_cam = if self.selected_cam == 1 { 0 } else { 1 };
-                    let _ = self.cam_switch_tx.send(self.selected_cam);
-                }
+                    ui.colored_label(
+                        theme::SEMANTIC_MESH,
+                        egui::RichText::new(format!("{} | {:.0} FPS", snap.assignments.local_role.label(), self.fps_ema)).monospace(),
+                    );
+                    ui.separator();
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::BenchAndLogs, "Bench & Logs");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::MissionAssistant, "Mission");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::FlightHud, "Flight HUD");
+                    if ui.button(format!("Layout: {}", self.layout_mode.label())).clicked() {
+                        self.layout_mode = match self.layout_mode {
+                            CameraLayoutMode::Pip => CameraLayoutMode::Split,
+                            CameraLayoutMode::Split => CameraLayoutMode::Single,
+                            CameraLayoutMode::Single => CameraLayoutMode::Pip,
+                        };
+                    }
+                    if ui.button("Swap Cams").clicked() {
+                        self.swapped_cams = !self.swapped_cams;
+                        let _ = self.cam_swap_tx.send(self.swapped_cams);
+                    }
+                    if ui.selectable_label(self.show_loupe, "4x Loupe").clicked() {
+                        self.show_loupe = !self.show_loupe;
+                    }
+                    if ui.button(format!("PWR: {} (F9)", snap.local_power_profile.label())).clicked() {
+                        let next = match snap.local_power_profile {
+                            PowerProfile::CompetitionMax => PowerProfile::Auto,
+                            PowerProfile::Auto => PowerProfile::Eco,
+                            PowerProfile::Eco => PowerProfile::CompetitionMax,
+                        };
+                        let _ = self.power_override_tx.send(next);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.selectable_value(&mut self.active_tab, ActiveTab::BenchAndLogs, "Bench & Logs");
+                        ui.selectable_value(&mut self.active_tab, ActiveTab::MissionAssistant, "Mission");
+                        ui.selectable_value(&mut self.active_tab, ActiveTab::FlightHud, "Flight HUD");
+                    });
                 });
             });
-        });
 
-        let show_sidebar = snap.assignments.local_role != MeshTopologyRole::PilotPrimary
-            || self.active_tab != ActiveTab::FlightHud;
-
-        if show_sidebar {
-            egui::SidePanel::left("mesh_and_mission_panel")
-                .default_width(270.0)
-                .show(ctx, |ui| {
-                    ui.heading("Elastic Mesh Nodes");
-                    for n in &snap.nodes {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(theme::SEMANTIC_MESH, &n.hostname);
-                                ui.label(format!("({})", n.gpu_tier.label()));
-                            });
-                            ui.label(format!("{} | {}% Bat | {} Hz", n.power_profile.label(), n.battery_pct, n.panel_hz));
+        match self.active_tab {
+            ActiveTab::MissionAssistant => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("ISDC 2027 Legal Mission Assistant (Read-Only)");
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.strong("Science Mission — 3-Zone Atmospheric & 30cm AA-Battery Drop");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for z in 1..=3u8 {
+                                let count = self.mission.zone_samples[(z - 1) as usize];
+                                let col = if count >= 2 { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_WARN };
+                                ui.vertical(|ui| {
+                                    ui.colored_label(col, format!("Zone {z}: {count}/2 samples"));
+                                    if ui.button(format!("Bookmark Zone {z}")).clicked() {
+                                        self.mission.record_zone_sample(z);
+                                    }
+                                });
+                            }
                         });
-                    }
-                    ui.separator();
-                    ui.heading("Live Detections");
-                    ui.label(format!("Inference: {:.1} ms | {} boxes", snap.detections.inference_ms, snap.detections.boxes.len()));
-                    for b in &snap.detections.boxes {
-                        ui.colored_label(
-                            theme::SEMANTIC_TARGET,
-                            format!("#{} {} ({:.0}%)", b.id, b.label, b.confidence * 100.0),
-                        );
-                    }
-                    ui.separator();
-                    ui.heading("Legal Mission Assistant");
-                    ui.label(format!("Science Zones: {:?}", self.mission.zone_samples));
-                    if ui.button("Bookmark Zone 1").clicked() { self.mission.record_zone_sample(1); }
-                    if ui.button("Bookmark Zone 2").clicked() { self.mission.record_zone_sample(2); }
-                    if ui.button("Bookmark Zone 3").clicked() { self.mission.record_zone_sample(3); }
+                    });
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.strong("Technology Mission — Solar Cleaning & 50m Vicinity Survey");
+                        ui.horizontal(|ui| {
+                            if ui.button("Capture Solar BEFORE").clicked() {
+                                self.mission.solar_before_captured = true;
+                            }
+                            if ui.button("Capture Solar AFTER").clicked() {
+                                self.mission.solar_after_captured = true;
+                            }
+                            if ui.button("Log Vicinity Object").clicked() {
+                                self.mission.vicinity_objects_logged += 1;
+                            }
+                        });
+                        ui.label(format!(
+                            "Before: {} | After: {} | 50m Objects: {}/5",
+                            self.mission.solar_before_captured,
+                            self.mission.solar_after_captured,
+                            self.mission.vicinity_objects_logged
+                        ));
+                    });
                 });
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::BG_CANVAS))
-            .show(ctx, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let loupe_roi = compute_loupe_roi(&snap.detections, self.vision_cfg.loupe_zoom)
-                    .unwrap_or([0.375, 0.375, 0.625, 0.625]);
-                let alert_level = if snap.telemetry.agl_ft >= 25.0 || snap.lora.state == KillSwitchState::Triggered {
-                    2.0
-                } else if snap.telemetry.agl_ft >= 22.0 || snap.peer_lost_banner.is_some() {
-                    1.0
-                } else {
-                    0.0
-                };
-                let has_live_video = if snap.live_frame.is_some() { 1.0 } else { 0.0 };
-                let uniforms = HudShaderUniforms {
-                    time_sec: self.start_time.elapsed().as_secs_f32(),
-                    width: rect.width(),
-                    height: rect.height(),
-                    roll_rad: roll,
-                    pitch_rad: pitch,
-                    reticle_dx_norm: rx_norm,
-                    reticle_dy_norm: ry_norm,
-                    rcas_sharpness: self.vision_cfg.rcas_sharpness,
-                    loupe_roi,
-                    target_box: [0.0; 4],
-                    show_loupe: if snap.assignments.local_role != MeshTopologyRole::PilotPrimary { 1.0 } else { 0.0 },
-                    alert_level,
-                    has_live_video,
-                    _pad1: 0.0,
-                };
-
-                let cb = egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    HudPaintCallback {
-                        uniforms,
-                        live_frame: snap.live_frame.clone(),
-                    },
-                );
-                ui.painter().add(cb);
-
-                // Draw live detection bounding boxes over the video viewport
-                for b in &snap.detections.boxes {
-                    let x0 = rect.left() + b.bbox_norm[0] * rect.width();
-                    let y0 = rect.top() + b.bbox_norm[1] * rect.height();
-                    let x1 = rect.left() + b.bbox_norm[2] * rect.width();
-                    let y1 = rect.top() + b.bbox_norm[3] * rect.height();
-                    let box_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                    ui.painter().rect_stroke(box_rect, 2.0, egui::Stroke::new(2.0_f32, theme::SEMANTIC_TARGET));
-                    ui.painter().text(
-                        egui::pos2(x0 + 4.0, (y0 - 16.0).max(rect.top() + 4.0)),
-                        egui::Align2::LEFT_TOP,
-                        format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0),
-                        egui::FontId::monospace(12.0),
-                        theme::SEMANTIC_TARGET,
-                    );
+            }
+            ActiveTab::BenchAndLogs => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("Live Phone All-Sensors & Bench Diagnostics");
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        let t = &snap.telemetry;
+                        ui.monospace(format!("Roll: {:+6.1} deg   Pitch: {:+6.1} deg   Yaw: {:+6.1} deg",
+                            t.roll_rad.to_degrees(), t.pitch_rad.to_degrees(), t.yaw_rad.to_degrees()));
+                        ui.monospace(format!("Vibration Peak: {:.3} m/s^2   AGL: {:.1} ft", t.vibration_peak, t.agl_ft));
+                        ui.monospace(format!("GPS: {:.6}, {:.6}   Battery: {}%", t.gps_lat, t.gps_lon, t.battery_remaining_pct));
+                        ui.monospace(format!("AI Inference: {:.1} ms   Detections: {}", snap.detections.inference_ms, snap.detections.boxes.len()));
+                    });
+                });
+            }
+            ActiveTab::FlightHud => {
+                let show_sidebar = snap.assignments.local_role != MeshTopologyRole::PilotPrimary;
+                if show_sidebar {
+                    egui::SidePanel::left("mesh_sidebar")
+                        .default_width(245.0)
+                        .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(10.0))
+                        .show(ctx, |ui| {
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("ELASTIC MESH").strong().size(11.0));
+                            for n in &snap.nodes {
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(theme::SEMANTIC_MESH, &n.hostname);
+                                        ui.label(n.gpu_tier.label());
+                                    });
+                                    ui.monospace(format!("{} | {}% Bat | {}Hz", n.power_profile.label(), n.battery_pct, n.panel_hz));
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("LIVE DETECTIONS").strong().size(11.0));
+                            ui.monospace(format!("{:.1} ms | {} targets", snap.detections.inference_ms, snap.detections.boxes.len()));
+                            for b in &snap.detections.boxes {
+                                ui.colored_label(
+                                    theme::SEMANTIC_TARGET,
+                                    egui::RichText::new(format!("#{} {} ({:.0}%)", b.id, b.label, b.confidence * 100.0)).monospace(),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("SCIENCE ZONES").strong().size(11.0));
+                            ui.horizontal(|ui| {
+                                for z in 1..=3u8 {
+                                    let c = self.mission.zone_samples[(z - 1) as usize];
+                                    if ui.button(format!("Z{z}:{c}")).clicked() {
+                                        self.mission.record_zone_sample(z);
+                                    }
+                                }
+                            });
+                        });
                 }
 
-                let hover_sec = predict_hover_seconds_remaining(&snap.telemetry, 0.018, 5200.0);
-                egui::Area::new(egui::Id::new("telem_pill"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -14.0])
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(theme::BG_CANVAS))
                     .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 33, 225))
-                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                            .inner_margin(10.0)
-                            .rounding(4.0)
-                            .show(ui, |ui| {
-                                ui.colored_label(
-                                    theme::TEXT_PRIMARY,
-                                    egui::RichText::new(format!(
-                                        "BAT {}S {:.2}V ({:.0}s) | VIBE {:.2} | GPS {:.4},{:.4}",
-                                        snap.telemetry.battery_cells,
-                                        snap.telemetry.battery_v,
-                                        hover_sec,
-                                        snap.telemetry.vibration_peak,
-                                        snap.telemetry.gps_lat,
-                                        snap.telemetry.gps_lon,
-                                    ))
-                                    .monospace(),
-                                );
-                                let ks_col = if snap.lora.link_healthy { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_CRIT };
-                                ui.colored_label(
-                                    ks_col,
-                                    egui::RichText::new(format!(
-                                        "IN865 {:.1}MHz | RSSI {}dBm | {:?}",
-                                        snap.lora.freq_mhz, snap.lora.rssi_dbm, snap.lora.state
-                                    ))
-                                    .monospace(),
-                                );
+                        let rect = ui.available_rect_before_wrap();
+                        let loupe_roi = compute_loupe_roi(&snap.detections, self.vision_cfg.loupe_zoom)
+                            .unwrap_or([0.375, 0.375, 0.625, 0.625]);
+                        let alert_level = if snap.telemetry.agl_ft >= 25.0 || snap.lora.state == KillSwitchState::Triggered {
+                            2.0
+                        } else if snap.telemetry.agl_ft >= 22.0 || snap.peer_lost_banner.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let uniforms = HudShaderUniforms {
+                            time_sec: self.start_time.elapsed().as_secs_f32(),
+                            width: rect.width(),
+                            height: rect.height(),
+                            roll_rad: roll,
+                            pitch_rad: pitch,
+                            reticle_dx_norm: rx_norm,
+                            reticle_dy_norm: ry_norm,
+                            rcas_sharpness: self.vision_cfg.rcas_sharpness,
+                            loupe_roi,
+                            show_loupe: if self.show_loupe && snap.cam1_frame.is_some() { 1.0 } else { 0.0 },
+                            alert_level,
+                            has_cam1: if snap.cam1_frame.is_some() { 1.0 } else { 0.0 },
+                            has_cam2: if snap.cam2_frame.is_some() { 1.0 } else { 0.0 },
+                            layout_mode: self.layout_mode.as_f32(),
+                            _pad0: 0.0,
+                            _pad1: 0.0,
+                            _pad2: 0.0,
+                        };
+
+                        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                            rect,
+                            HudPaintCallback {
+                                uniforms,
+                                cam1_frame: snap.cam1_frame.clone(),
+                                cam2_frame: snap.cam2_frame.clone(),
+                            },
+                        ));
+
+                        // Camera badges
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 12.0, rect.top() + 10.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("CAM 1: {}", snap.cam1_label),
+                            egui::FontId::monospace(11.0),
+                            theme::SEMANTIC_MESH,
+                        );
+                        if self.layout_mode == CameraLayoutMode::Pip && snap.cam2_frame.is_some() {
+                            ui.painter().text(
+                                egui::pos2(rect.left() + rect.width() * 0.022, rect.top() + rect.height() * 0.695),
+                                egui::Align2::LEFT_TOP,
+                                format!("CAM 2: {}", snap.cam2_label),
+                                egui::FontId::monospace(10.0),
+                                theme::SEMANTIC_TARGET,
+                            );
+                        } else if self.layout_mode == CameraLayoutMode::Split {
+                            ui.painter().text(
+                                egui::pos2(rect.left() + rect.width() * 0.51, rect.top() + 10.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("CAM 2: {}", snap.cam2_label),
+                                egui::FontId::monospace(11.0),
+                                theme::SEMANTIC_TARGET,
+                            );
+                        }
+                        if self.show_loupe && snap.cam1_frame.is_some() {
+                            ui.painter().text(
+                                egui::pos2(rect.left() + rect.width() * 0.765, rect.top() + rect.height() * 0.085),
+                                egui::Align2::LEFT_TOP,
+                                "4x TARGET LOUPE",
+                                egui::FontId::monospace(10.0),
+                                theme::SEMANTIC_TARGET,
+                            );
+                        }
+
+                        // Sleek Corner-Bracket Detection Boxes
+                        let draw_w = if self.layout_mode == CameraLayoutMode::Split { rect.width() * 0.5 } else { rect.width() };
+                        for b in &snap.detections.boxes {
+                            let x0 = rect.left() + b.bbox_norm[0] * draw_w;
+                            let y0 = rect.top() + b.bbox_norm[1] * rect.height();
+                            let x1 = rect.left() + b.bbox_norm[2] * draw_w;
+                            let y1 = rect.top() + b.bbox_norm[3] * rect.height();
+                            let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
+                            let st = egui::Stroke::new(2.0_f32, theme::SEMANTIC_TARGET);
+                            let p = ui.painter();
+                            p.line_segment([egui::pos2(x0, y0), egui::pos2(x0 + c_len, y0)], st);
+                            p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y0 + c_len)], st);
+                            p.line_segment([egui::pos2(x1, y0), egui::pos2(x1 - c_len, y0)], st);
+                            p.line_segment([egui::pos2(x1, y0), egui::pos2(x1, y0 + c_len)], st);
+                            p.line_segment([egui::pos2(x0, y1), egui::pos2(x0 + c_len, y1)], st);
+                            p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
+                            p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
+                            p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
+                            p.text(
+                                egui::pos2(x0 + 2.0, (y0 - 15.0).max(rect.top() + 24.0)),
+                                egui::Align2::LEFT_TOP,
+                                format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0),
+                                egui::FontId::monospace(11.0),
+                                theme::SEMANTIC_TARGET,
+                            );
+                        }
+
+                        // Bottom-Right Telemetry Pill
+                        let hover_sec = predict_hover_seconds_remaining(&snap.telemetry, 0.018, 5200.0);
+                        egui::Area::new(egui::Id::new("telem_pill"))
+                            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+                            .show(ctx, |ui| {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 22, 225))
+                                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
+                                    .inner_margin(9.0)
+                                    .rounding(4.0)
+                                    .show(ui, |ui| {
+                                        ui.colored_label(
+                                            theme::TEXT_PRIMARY,
+                                            egui::RichText::new(format!(
+                                                "BAT {}S {:.2}V ({:.0}s) | VIBE {:.2} | GPS {:.4},{:.4}",
+                                                snap.telemetry.battery_cells,
+                                                snap.telemetry.battery_v,
+                                                hover_sec,
+                                                snap.telemetry.vibration_peak,
+                                                snap.telemetry.gps_lat,
+                                                snap.telemetry.gps_lon,
+                                            ))
+                                            .monospace()
+                                            .size(11.5),
+                                        );
+                                        let ks_col = if snap.lora.link_healthy { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_CRIT };
+                                        ui.colored_label(
+                                            ks_col,
+                                            egui::RichText::new(format!(
+                                                "IN865 {:.1}MHz | RSSI {}dBm | {:?}",
+                                                snap.lora.freq_mhz, snap.lora.rssi_dbm, snap.lora.state
+                                            ))
+                                            .monospace()
+                                            .size(11.5),
+                                        );
+                                    });
                             });
                     });
-            });
-
-        if snap.local_power_profile == PowerProfile::Eco {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        } else {
-            ctx.request_repaint();
+            }
         }
+
+        // Pace UI at ~30-60 Hz instead of 100% GPU busy-spin
+        let interval_ms = if snap.local_power_profile == PowerProfile::Eco { 33 } else { 16 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
     }
 }
 
 struct HudPaintCallback {
     uniforms: HudShaderUniforms,
-    live_frame: Option<Arc<LiveFrame>>,
+    cam1_frame: Option<Arc<LiveFrame>>,
+    cam2_frame: Option<Arc<LiveFrame>>,
 }
 
 impl egui_wgpu::CallbackTrait for HudPaintCallback {
@@ -492,40 +656,48 @@ impl egui_wgpu::CallbackTrait for HudPaintCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(res) = resources.get_mut::<HudShaderResources>() {
-            if let Some(ref f) = self.live_frame {
-                if f.seq != res.last_seq && f.width > 0 && f.height > 0 {
-                    if res.cam_size != (f.width, f.height) {
-                        res.cam_tex = HudShaderResources::create_cam_texture(device, f.width, f.height);
-                        res.bind_group = HudShaderResources::create_bind_group(
-                            device,
-                            &res.bgl,
-                            &res.uniform_buffer,
-                            &res.cam_tex,
-                            &res.sampler,
-                        );
-                        res.cam_size = (f.width, f.height);
+            let mut rebound = false;
+            if let Some(ref f) = self.cam1_frame {
+                if f.seq != res.cam1_seq && f.width > 0 && f.height > 0 {
+                    if res.cam1_size != (f.width, f.height) {
+                        res.cam1_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, "Cam1");
+                        res.cam1_size = (f.width, f.height);
+                        rebound = true;
                     }
                     queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture: &res.cam_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                        wgpu::ImageCopyTexture { texture: &res.cam1_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                         &f.rgba,
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(4 * f.width),
-                            rows_per_image: Some(f.height),
-                        },
-                        wgpu::Extent3d {
-                            width: f.width,
-                            height: f.height,
-                            depth_or_array_layers: 1,
-                        },
+                        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * f.width), rows_per_image: Some(f.height) },
+                        wgpu::Extent3d { width: f.width, height: f.height, depth_or_array_layers: 1 },
                     );
-                    res.last_seq = f.seq;
+                    res.cam1_seq = f.seq;
                 }
+            }
+            if let Some(ref f) = self.cam2_frame {
+                if f.seq != res.cam2_seq && f.width > 0 && f.height > 0 {
+                    if res.cam2_size != (f.width, f.height) {
+                        res.cam2_tex = HudShaderResources::create_cam_texture(device, f.width, f.height, "Cam2");
+                        res.cam2_size = (f.width, f.height);
+                        rebound = true;
+                    }
+                    queue.write_texture(
+                        wgpu::ImageCopyTexture { texture: &res.cam2_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        &f.rgba,
+                        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * f.width), rows_per_image: Some(f.height) },
+                        wgpu::Extent3d { width: f.width, height: f.height, depth_or_array_layers: 1 },
+                    );
+                    res.cam2_seq = f.seq;
+                }
+            }
+            if rebound {
+                res.bind_group = HudShaderResources::create_bind_group(
+                    device,
+                    &res.bgl,
+                    &res.uniform_buffer,
+                    &res.cam1_tex,
+                    &res.cam2_tex,
+                    &res.sampler,
+                );
             }
             queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
         }
