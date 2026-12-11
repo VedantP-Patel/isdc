@@ -4,6 +4,9 @@
 //! - Cam 2 (Downward Nadir): Tiled detection (`stage1_search.onnx`) + 4x Target Loupe.
 //! - Wait-free `rtrb` background recorder + 15-min Mars/Solar post-flight exporter.
 
+pub mod camera;
+pub mod detector;
+pub mod phone_bridge;
 pub mod postprocess;
 pub mod recorder;
 

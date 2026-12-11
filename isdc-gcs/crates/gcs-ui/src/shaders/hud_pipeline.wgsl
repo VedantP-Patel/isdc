@@ -1,4 +1,4 @@
-// WGPU Shader Pass: Mars Terrain / Video Feed + RCAS Sharpening + 4x Target Loupe + SDF Vector HUD
+// WGPU Shader Pass: Live Camera / Mars Terrain + RCAS Sharpening + 4x Target Loupe + SDF Vector HUD
 
 struct HudUniforms {
     time_sec: f32,
@@ -13,11 +13,13 @@ struct HudUniforms {
     target_box: vec4<f32>,
     show_loupe: f32,
     alert_level: f32, // 0 = safe, 1 = amber, 2 = red critical
-    _pad0: f32,
+    has_live_video: f32,
     _pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: HudUniforms;
+@group(0) @binding(1) var cam_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam_samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -29,18 +31,19 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     var out: VsOut;
     let x = f32(i32(idx) & 1);
     let y = f32(i32(idx >> 1) & 1);
-    out.pos = vec4<f32>(x * 4.0 - 1.0, 2.0 - y * 4.0, 0.0, 1.0);
+    out.pos = vec4<f32>(x * 4.0 - 1.0, 1.0 - y * 4.0, 0.0, 1.0);
     out.uv = vec2<f32>(x * 2.0, y * 2.0);
     return out;
 }
 
 fn terrain_sample(uv: vec2<f32>, t: f32) -> vec3<f32> {
-    // Procedural Sproscape Mars regolith + crater texture (or live NV12/RGBA sample when bound)
+    if (u.has_live_video > 0.5) {
+        return textureSampleLevel(cam_tex, cam_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    }
     let p = (uv - 0.5) * vec2<f32>(3.2, 1.8) + vec2<f32>(t * 0.03, t * 0.015);
     let n1 = sin(p.x * 12.0 + cos(p.y * 9.0)) * 0.5 + 0.5;
     let n2 = cos(p.x * 31.0 - p.y * 27.0) * 0.5 + 0.5;
     let base = vec3<f32>(0.22, 0.11, 0.08) + vec3<f32>(0.10, 0.05, 0.03) * (n1 * 0.7 + n2 * 0.3);
-    // Landing pad / solar target feature
     let d_pad = length(uv - vec2<f32>(0.50 + sin(t * 0.45) * 0.08, 0.50));
     let pad = smoothstep(0.055, 0.048, d_pad);
     return mix(base, vec3<f32>(0.88, 0.44, 0.14), pad * 0.85);
@@ -97,7 +100,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let horizon_alpha = 1.0 - smoothstep(0.0015, 0.0035, d_horizon);
     col = mix(col, vec3<f32>(0.06, 0.73, 0.51), horizon_alpha * 0.9);
 
-    // 30 cm Drop Reticle (amber/cyan ring)
+    // 30 cm Drop Reticle (amber ring)
     let drop_center = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
     let d_ring = abs(length(p - drop_center) - 0.048);
     let ring_alpha = 1.0 - smoothstep(0.0015, 0.0035, d_ring);

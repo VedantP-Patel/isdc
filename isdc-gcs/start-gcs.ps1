@@ -1,6 +1,7 @@
 param(
     [switch]$Simulate,
     [switch]$BenchMode,
+    [switch]$PhoneBridge,
     [ValidateSet("auto", "max", "eco")]
     [string]$PowerProfile = "max"
 )
@@ -28,6 +29,7 @@ if (-not (Test-Path $Exe)) {
 $ArgsList = @("--power-profile", $PowerProfile)
 if ($Simulate) { $ArgsList += "--simulate" }
 if ($BenchMode) { $ArgsList += "--bench-mode" }
+if ($PhoneBridge) { $ArgsList += "--phone-bridge" }
 
 Write-Host "Launching $Exe $($ArgsList -join ' ')" -ForegroundColor Cyan
 & $Exe @ArgsList

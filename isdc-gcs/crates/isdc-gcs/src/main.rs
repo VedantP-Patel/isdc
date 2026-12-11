@@ -5,13 +5,18 @@ use eframe::egui;
 use gcs_autopilot::OperatingMode;
 use gcs_mesh::MeshTransport;
 use gcs_protocol::{
-    stream_id, GpuTier, LoraInterlockFrame, MeshMessage, NodeCapabilityBeacon,
+    stream_id, DetectionBoxSet, GpuTier, LoraInterlockFrame, MeshMessage, NodeCapabilityBeacon,
     NormalizedTelemetry, PowerProfile, MESH_PORT,
 };
 use gcs_scheduler::{compute_assignments, query_system_power};
 use gcs_ui::{GcsApp, HudSnapshot};
+use gcs_vision::camera::spawn_laptop_webcam;
+use gcs_vision::detector::LiveDetector;
+use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge};
 use gcs_vision::simulated_detections;
 use mimalloc::MiMalloc;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use triple_buffer::TripleBuffer;
 
@@ -28,15 +33,15 @@ enum CliPowerProfile {
 #[derive(Parser)]
 #[command(name = "isdc-gcs", about = "ISDC Elastic N>=1 Peer Mesh GCS")]
 struct Cli {
-    /// Pit-stop / bench mode (unlocks FC param delta-flash & calibration; default is Competition Read-Only)
     #[arg(long)]
     bench_mode: bool,
-    /// Power/performance profile override
     #[arg(long, value_enum, default_value = "max")]
     power_profile: CliPowerProfile,
-    /// Offline simulation mode (Mars terrain + mock telemetry)
     #[arg(long)]
     simulate: bool,
+    /// Enable USB Phone Bridge (adb reverse tcp:8088) + Laptop Webcam + Live ONNX Detection
+    #[arg(long)]
+    phone_bridge: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -86,24 +91,52 @@ fn main() -> eframe::Result<()> {
             local_power_profile: initial_power,
             panel_hz: 144,
             peer_lost_banner: None,
+            active_camera_label: "SIMULATED MARS".to_string(),
+            live_frame: None,
         }
     };
 
     let (mut buf_tx, buf_rx) = TripleBuffer::new(&initial_snapshot).split();
     let (pwr_tx, pwr_rx) = std::sync::mpsc::channel::<PowerProfile>();
+    let (cam_tx, cam_rx) = std::sync::mpsc::channel::<u8>();
+
+    let phone_state = if cli.phone_bridge {
+        let st = spawn_phone_bridge(8088);
+        setup_adb_reverse_and_open(8088);
+        Some(st)
+    } else {
+        None
+    };
+    let laptop_cam = if cli.phone_bridge {
+        Some(spawn_laptop_webcam(0))
+    } else {
+        None
+    };
 
     std::thread::Builder::new()
         .name("gcs-mesh-loop".to_string())
         .spawn(move || {
             let mut mesh = MeshTransport::new(local_node_id, MESH_PORT);
             let mut power_profile = initial_power;
+            let mut selected_cam: u8 = 1;
             let start = Instant::now();
             let mut frame_id = 0u64;
             let mut last_beacon = Instant::now() - Duration::from_secs(1);
 
+            let onnx_path = [
+                Path::new("../models/stage1_search.onnx"),
+                Path::new("models/stage1_search.onnx"),
+            ]
+            .into_iter()
+            .find(|p| p.exists());
+            let detector = LiveDetector::load(onnx_path);
+
             loop {
                 while let Ok(p) = pwr_rx.try_recv() {
                     power_profile = p;
+                }
+                while let Ok(c) = cam_rx.try_recv() {
+                    selected_cam = c;
                 }
                 let sys_pwr = query_system_power();
                 let local_node = NodeCapabilityBeacon {
@@ -147,14 +180,58 @@ fn main() -> eframe::Result<()> {
                     telem.vx_mps = (t * 0.5).sin() * 1.8;
                 }
 
+                // Ingest all phone sensors (IMU, accel/vibration, GPS, battery)
+                if let Some(ref ps) = phone_state {
+                    if let Ok(guard) = ps.latest_sensors.lock() {
+                        if let Some(ref s) = *guard {
+                            telem.roll_rad = s.roll_deg.to_radians();
+                            telem.pitch_rad = s.pitch_deg.to_radians();
+                            telem.yaw_rad = s.yaw_deg.to_radians();
+                            let accel_mag = (s.ax * s.ax + s.ay * s.ay + s.az * s.az).sqrt();
+                            telem.vibration_peak = (accel_mag - 9.81).abs();
+                            if let (Some(lat), Some(lon)) = (s.lat, s.lon) {
+                                telem.gps_lat = lat;
+                                telem.gps_lon = lon;
+                            }
+                            if let Some(alt_m) = s.alt_m {
+                                telem.agl_ft = (alt_m * 3.28084).max(0.0);
+                            }
+                            if let Some(bp) = s.battery_pct {
+                                telem.battery_remaining_pct = bp;
+                            }
+                        }
+                    }
+                }
+
+                // Select live frame from Phone (Cam 1) or Laptop Webcam (Cam 0)
+                let phone_frame = phone_state
+                    .as_ref()
+                    .and_then(|ps| ps.latest_frame.lock().ok().and_then(|g| g.clone()));
+                let laptop_frame = laptop_cam
+                    .as_ref()
+                    .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()));
+
+                let (active_label, chosen_frame) = match (selected_cam, phone_frame, laptop_frame) {
+                    (1, Some(pf), _) => ("PHONE CAM + SENSORS".to_string(), Some(Arc::new(pf))),
+                    (0, _, Some(lf)) => ("LAPTOP WEBCAM".to_string(), Some(Arc::new(lf))),
+                    (_, Some(pf), _) => ("PHONE CAM + SENSORS".to_string(), Some(Arc::new(pf))),
+                    (_, _, Some(lf)) => ("LAPTOP WEBCAM".to_string(), Some(Arc::new(lf))),
+                    _ => ("SIMULATED MARS".to_string(), None),
+                };
+
+                let detections: DetectionBoxSet = if let Some(ref f) = chosen_frame {
+                    detector.detect(f, selected_cam)
+                } else {
+                    simulated_detections(frame_id, t)
+                };
+
                 let nodes = vec![local_node];
                 let assignments = compute_assignments(&nodes, local_node_id);
-                let lora = gcs_lora_bridge::probe_and_read_once(local_node_id)
-                    .unwrap_or_default();
+                let lora = gcs_lora_bridge::probe_and_read_once(local_node_id).unwrap_or_default();
 
                 buf_tx.write(HudSnapshot {
                     telemetry: telem,
-                    detections: simulated_detections(frame_id, t),
+                    detections,
                     lora,
                     nodes,
                     assignments,
@@ -162,6 +239,8 @@ fn main() -> eframe::Result<()> {
                     local_power_profile: power_profile,
                     panel_hz: 144,
                     peer_lost_banner: None,
+                    active_camera_label: active_label,
+                    live_frame: chosen_frame,
                 });
                 frame_id += 1;
                 std::thread::sleep(Duration::from_millis(16));
@@ -175,7 +254,7 @@ fn main() -> eframe::Result<()> {
             .with_title("ISDC 2027 Elastic Mesh GCS"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            present_mode: wgpu::PresentMode::AutoNoVsync,
+            present_mode: wgpu::PresentMode::Mailbox,
             desired_maximum_frame_latency: Some(1),
             ..Default::default()
         },
@@ -185,6 +264,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ISDC 2027 Elastic Mesh GCS",
         native_options,
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx)))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, cam_tx)))),
     )
 }
