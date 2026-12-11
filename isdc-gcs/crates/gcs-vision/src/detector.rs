@@ -175,6 +175,7 @@ impl LiveDetector {
         let mut cell_luma = [0.0f32; GW * GH];
         let mut cell_sat = [0.0f32; GW * GH];
         let mut cell_edge = [0.0f32; GW * GH];
+        let mut cell_var = [0.0f32; GW * GH];
 
         for gy in 0..GH {
             let y0 = gy * h / GH;
@@ -183,6 +184,7 @@ impl LiveDetector {
                 let x0 = gx * w / GW;
                 let x1 = (gx + 1) * w / GW;
                 let mut l_acc = 0.0f32;
+                let mut l2_acc = 0.0f32;
                 let mut s_acc = 0.0f32;
                 let mut e_acc = 0.0f32;
                 let mut prev_l = 0.0f32;
@@ -196,6 +198,7 @@ impl LiveDetector {
                         let b = frame.rgba[off + 2] as f32 / 255.0;
                         let l = 0.299 * r + 0.587 * g + 0.114 * b;
                         l_acc += l;
+                        l2_acc += l * l;
                         s_acc += r.max(g).max(b) - r.min(g).min(b);
                         if cnt > 0.0 {
                             e_acc += (l - prev_l).abs();
@@ -205,13 +208,15 @@ impl LiveDetector {
                     }
                 }
                 let idx = gy * GW + gx;
-                cell_luma[idx] = l_acc / cnt.max(1.0);
+                let mean_l = l_acc / cnt.max(1.0);
+                cell_luma[idx] = mean_l;
                 cell_sat[idx] = s_acc / cnt.max(1.0);
                 cell_edge[idx] = e_acc / cnt.max(1.0);
+                cell_var[idx] = ((l2_acc / cnt.max(1.0)) - mean_l * mean_l).max(0.0).sqrt();
             }
         }
 
-        // Local 5x5 neighborhood background contrast (robust under uneven lighting)
+        // Local 5x5 neighborhood contrast + edge/variance excess (detects same-color & camo objects!)
         let mut active = [false; GW * GH];
         let mut score_grid = [0.0f32; GW * GH];
         let mut local_bg = [0.0f32; GW * GH];
@@ -220,6 +225,8 @@ impl LiveDetector {
             for gx in 0..GW {
                 let mut sum_l = 0.0f32;
                 let mut sum_s = 0.0f32;
+                let mut sum_e = 0.0f32;
+                let mut sum_v = 0.0f32;
                 let mut n_cnt = 0.0f32;
                 for dy in -2isize..=2 {
                     for dx in -2isize..=2 {
@@ -229,6 +236,8 @@ impl LiveDetector {
                             let nidx = ny as usize * GW + nx as usize;
                             sum_l += cell_luma[nidx];
                             sum_s += cell_sat[nidx];
+                            sum_e += cell_edge[nidx];
+                            sum_v += cell_var[nidx];
                             n_cnt += 1.0;
                         }
                     }
@@ -236,14 +245,18 @@ impl LiveDetector {
                 let idx = gy * GW + gx;
                 let bg_l = sum_l / n_cnt.max(1.0);
                 let bg_s = sum_s / n_cnt.max(1.0);
+                let bg_e = sum_e / n_cnt.max(1.0);
+                let bg_v = sum_v / n_cnt.max(1.0);
                 local_bg[idx] = bg_l;
 
                 let d_luma = (cell_luma[idx] - bg_l).abs();
                 let d_sat = (cell_sat[idx] - bg_s).max(0.0);
-                let sc = d_luma * 1.8 + d_sat * 1.4 + cell_edge[idx] * 0.8;
+                let d_edge = (cell_edge[idx] - bg_e).max(0.0);
+                let d_var = (cell_var[idx] - bg_v).max(0.0);
+                let sc = d_luma * 1.5 + d_sat * 1.2 + d_edge * 4.5 + d_var * 3.5;
                 score_grid[idx] = sc;
-                // Ignore flat uniform walls/ceilings lacking edge detail or color saturation
-                if sc > 0.26 && (cell_edge[idx] > 0.025 || cell_sat[idx] > 0.22) {
+                // Fires on either color/luma contrast OR same-color structural edge/variance!
+                if sc > 0.24 && (cell_edge[idx] > 0.020 || cell_sat[idx] > 0.22 || d_var > 0.018) {
                     active[idx] = true;
                 }
             }
@@ -306,7 +319,9 @@ impl LiveDetector {
                     let avg_s = sat_sum / cells as f32;
                     let label = if avg_s > 0.35 {
                         "color_target"
-                    } else if avg_l > avg_bg + 0.08 {
+                    } else if (avg_l - avg_bg).abs() < 0.07 {
+                        "textured_object"
+                    } else if avg_l > avg_bg + 0.07 {
                         "bright_object"
                     } else {
                         "dark_object"

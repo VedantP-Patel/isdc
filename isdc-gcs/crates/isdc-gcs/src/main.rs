@@ -321,7 +321,7 @@ fn main() -> eframe::Result<()> {
                     mavlink_packets: mav_udp.packets_rx,
                 });
                 frame_id += 1;
-                std::thread::sleep(Duration::from_millis(33));
+                std::thread::sleep(Duration::from_millis(8));
             }
         })
         .ok();

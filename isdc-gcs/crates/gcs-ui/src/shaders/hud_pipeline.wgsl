@@ -79,21 +79,20 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        // Noise-gated EASU: smooth flat sensor/JPEG grain, preserve crisp directional edges
-        let avg_n = 0.25 * (n + s + e + w);
+        // Directional edge-preserving interpolation (no flat blur!)
         let gx = abs(dot(e - w, luma_w));
         let gy = abs(dot(s - n, luma_w));
         let edge_dir = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
-        let is_edge = smoothstep(0.04, 0.14, local_contrast);
-        base = mix(mix(c, avg_n, 0.35), mix(c, edge_dir, 0.25), is_edge);
+        let is_edge = smoothstep(0.05, 0.16, local_contrast);
+        base = mix(c, edge_dir, is_edge * 0.25);
     }
 
-    // Halo-free RCAS: only sharpen real edges (suppress grain on flat areas)
-    let edge_gate = smoothstep(0.05, 0.16, local_contrast);
+    // Crisp halo-free RCAS
+    let edge_gate = smoothstep(0.04, 0.15, local_contrast);
     let mn = min(c, min(min(n, s), min(e, w)));
     let mx = max(c, max(max(n, s), max(e, w)));
     let high_pass = base * 4.0 - (n + s + e + w);
-    return clamp(base + high_pass * (sharp * 0.22 * edge_gate), mn, mx);
+    return clamp(base + high_pass * (sharp * 0.28 * edge_gate), mn, mx);
 }
 
 fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
