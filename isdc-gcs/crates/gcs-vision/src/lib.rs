@@ -37,7 +37,7 @@ impl Default for VisionPipelineConfig {
             cam2_nadir_tile_2x2: true,
             lab_clahe_enabled: true,
             upscaler: UpscalerMode::NativeSharpRcas,
-            rcas_sharpness: 0.65,
+            rcas_sharpness: 0.35,
             loupe_zoom: 4.0,
         }
     }

@@ -61,11 +61,11 @@ const PHONE_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
-  <button id="btn">START COOL STREAM (480p20)</button>
-  <button id="hdBtn" style="margin-top:8px;background:#1a222e;color:#38bdf8;border:1px solid #222b38;padding:10px;font-size:14px;">MODE: COOL 480p20 (Tap for HD 720p24)</button>
+  <button id="btn">START 720p20 STREAM</button>
+  <button id="hdBtn" style="margin-top:8px;background:#1a222e;color:#38bdf8;border:1px solid #222b38;padding:10px;font-size:14px;">MODE: 720p20 (Tap for Cool 480p20)</button>
   <div id="stats">Status: Ready (USB/Wi-Fi)</div>
   <video id="vid" autoplay playsinline muted></video>
-  <canvas id="cvs" width="854" height="480" style="display:none"></canvas>
+  <canvas id="cvs" width="1280" height="720" style="display:none"></canvas>
 <script>
 const btn = document.getElementById('btn');
 const hdBtn = document.getElementById('hdBtn');
@@ -73,10 +73,10 @@ const stats = document.getElementById('stats');
 const vid = document.getElementById('vid');
 const cvs = document.getElementById('cvs');
 const ctx = cvs.getContext('2d', { alpha: false });
-let hdMode = false;
+let hdMode = true;
 hdBtn.onclick = () => {
   hdMode = !hdMode;
-  hdBtn.innerText = hdMode ? "MODE: HD 720p24 (Higher Heat)" : "MODE: COOL 480p20 (Tap for HD 720p24)";
+  hdBtn.innerText = hdMode ? "MODE: 720p20 (Tap for Cool 480p20)" : "MODE: COOL 480p20 (Tap for 720p20)";
 };
 let sensor = { roll_deg:0, pitch_deg:0, yaw_deg:0, ax:0, ay:0, az:9.8, lat:null, lon:null, alt_m:null, battery_pct:null, charging:null };
 
@@ -115,26 +115,26 @@ btn.onclick = async () => {
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 854 }, height: { ideal: 480 }, frameRate: { ideal: 20 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } },
       audio: false
     });
     vid.srcObject = stream;
     let lastSend = 0;
     const sendVideoFrame = (now) => {
-      const minGap = hdMode ? 41 : 50; // 24 fps HD or 20 fps Cool
-      if (ws.readyState === 1 && vid.readyState >= 2 && ws.bufferedAmount < 65536 && (now - lastSend) >= minGap) {
+      const minGap = 50; // 20 fps keeps phone cool while streaming crisp 720p
+      if (ws.readyState === 1 && vid.readyState >= 2 && ws.bufferedAmount < 131072 && (now - lastSend) >= minGap) {
         lastSend = now;
         const tw = hdMode ? 1280 : 854;
         const th = hdMode ? 720 : 480;
         if (cvs.width !== tw || cvs.height !== th) { cvs.width = tw; cvs.height = th; }
         ctx.drawImage(vid, 0, 0, tw, th);
         cvs.toBlob(blob => {
-          if (blob && ws.readyState === 1 && ws.bufferedAmount < 65536) {
+          if (blob && ws.readyState === 1 && ws.bufferedAmount < 131072) {
             blob.arrayBuffer().then(b => ws.send(b));
           }
           if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
           else setTimeout(() => sendVideoFrame(performance.now()), minGap);
-        }, 'image/jpeg', hdMode ? 0.78 : 0.72);
+        }, 'image/jpeg', hdMode ? 0.84 : 0.76);
       } else {
         if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
         else setTimeout(() => sendVideoFrame(performance.now()), 33);
