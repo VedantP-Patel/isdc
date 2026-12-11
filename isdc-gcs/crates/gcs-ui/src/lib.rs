@@ -387,9 +387,9 @@ impl eframe::App for GcsApp {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().max(0.001);
         self.last_frame = now;
-        self.fps_ema = self.fps_ema * 0.90 + (1.0 / dt) * 0.10;
-
         let snap = self.rx.read().clone();
+        let inst_fps = (1.0 / dt).min(snap.panel_hz.max(30) as f32);
+        self.fps_ema = self.fps_ema * 0.92 + inst_fps * 0.08;
         if self.agl_history.len() >= 120 {
             self.agl_history.pop_front();
         }
@@ -599,29 +599,43 @@ impl eframe::App for GcsApp {
                 let show_sidebar = snap.assignments.local_role != MeshTopologyRole::PilotPrimary;
                 if show_sidebar {
                     egui::SidePanel::left("mesh_sidebar")
-                        .default_width(250.0)
+                        .min_width(240.0)
+                        .max_width(270.0)
+                        .default_width(245.0)
+                        .resizable(false)
                         .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(10.0))
                         .show(ctx, |ui| {
                             ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("QUICK TELEMETRY").strong().size(11.0));
+                            ui.add_space(4.0);
                             let hover_s = predict_hover_seconds_remaining(&snap.telemetry, 0.018, 5200.0);
-                            ui.columns(2, |cols| {
-                                cols[0].group(|ui| {
-                                    ui.label("AGL");
-                                    ui.monospace(format!("{:.1} ft", snap.telemetry.agl_ft));
+                            egui::Grid::new("quick_telem_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .min_col_width(105.0)
+                                .show(ui, |ui| {
+                                    ui.group(|ui| {
+                                        ui.set_min_width(96.0);
+                                        ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("AGL").size(10.0));
+                                        ui.monospace(egui::RichText::new(format!("{:.1} ft", snap.telemetry.agl_ft)).strong());
+                                    });
+                                    ui.group(|ui| {
+                                        ui.set_min_width(96.0);
+                                        ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("GND SPD").size(10.0));
+                                        ui.monospace(egui::RichText::new(format!("{:.1} m/s", snap.telemetry.vx_mps)).strong());
+                                    });
+                                    ui.end_row();
+                                    ui.group(|ui| {
+                                        ui.set_min_width(96.0);
+                                        ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("HOVER").size(10.0));
+                                        ui.monospace(egui::RichText::new(format!("{:.0} s", hover_s)).strong());
+                                    });
+                                    ui.group(|ui| {
+                                        ui.set_min_width(96.0);
+                                        ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("VIBE").size(10.0));
+                                        ui.monospace(egui::RichText::new(format!("{:.2} m/s²", snap.telemetry.vibration_peak)).strong());
+                                    });
+                                    ui.end_row();
                                 });
-                                cols[1].group(|ui| {
-                                    ui.label("GND SPD");
-                                    ui.monospace(format!("{:.1} m/s", snap.telemetry.vx_mps));
-                                });
-                                cols[0].group(|ui| {
-                                    ui.label("HOVER");
-                                    ui.monospace(format!("{:.0} s", hover_s));
-                                });
-                                cols[1].group(|ui| {
-                                    ui.label("VIBE");
-                                    ui.monospace(format!("{:.2}", snap.telemetry.vibration_peak));
-                                });
-                            });
                             ui.add_space(6.0);
                             ui.colored_label(theme::TEXT_MUTED, egui::RichText::new("PHONE / FC IMU").strong().size(11.0));
                             ui.monospace(format!(

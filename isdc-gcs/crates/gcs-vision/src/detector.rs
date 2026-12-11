@@ -292,11 +292,13 @@ impl LiveDetector {
                 }
 
                 if cells >= 2 && cells <= (GW * GH) / 3 {
+                    let pad_x = 0.015_f32;
+                    let pad_y = 0.015_f32;
                     let bbox = [
-                        (min_x as f32 / GW as f32).clamp(0.0, 1.0),
-                        (min_y as f32 / GH as f32).clamp(0.0, 1.0),
-                        ((max_x + 1) as f32 / GW as f32).clamp(0.0, 1.0),
-                        ((max_y + 1) as f32 / GH as f32).clamp(0.0, 1.0),
+                        (min_x as f32 / GW as f32 - pad_x).clamp(0.0, 1.0),
+                        (min_y as f32 / GH as f32 - pad_y).clamp(0.0, 1.0),
+                        ((max_x + 1) as f32 / GW as f32 + pad_x).clamp(0.0, 1.0),
+                        ((max_y + 1) as f32 / GH as f32 + pad_y).clamp(0.0, 1.0),
                     ];
                     let avg_l = luma_sum / cells as f32;
                     let avg_bg = bg_sum / cells as f32;
@@ -308,13 +310,25 @@ impl LiveDetector {
                     } else {
                         "dark_object"
                     };
-                    boxes.push(DetectionBox {
-                        id: boxes.len() as u32 + 1,
-                        camera_id,
-                        label: label.to_string(),
-                        confidence: (0.52 + peak * 0.75).clamp(0.52, 0.96),
-                        bbox_norm: bbox,
-                    });
+                    let conf = (0.52 + peak * 0.75).clamp(0.52, 0.96);
+                    // Merge if overlapping with an existing box
+                    if let Some(existing) = boxes.iter_mut().find(|b: &&mut DetectionBox| iou(b.bbox_norm, bbox) > 0.15) {
+                        existing.bbox_norm = [
+                            existing.bbox_norm[0].min(bbox[0]),
+                            existing.bbox_norm[1].min(bbox[1]),
+                            existing.bbox_norm[2].max(bbox[2]),
+                            existing.bbox_norm[3].max(bbox[3]),
+                        ];
+                        existing.confidence = existing.confidence.max(conf);
+                    } else {
+                        boxes.push(DetectionBox {
+                            id: boxes.len() as u32 + 1,
+                            camera_id,
+                            label: label.to_string(),
+                            confidence: conf,
+                            bbox_norm: bbox,
+                        });
+                    }
                 }
             }
         }

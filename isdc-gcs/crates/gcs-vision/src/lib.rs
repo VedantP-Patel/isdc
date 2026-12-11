@@ -48,7 +48,6 @@ pub fn compute_loupe_roi(detections: &DetectionBoxSet, zoom: f32) -> Option<[f32
     let best = detections
         .boxes
         .iter()
-        .filter(|b| b.camera_id == 1)
         .max_by(|a, b| a.confidence.total_cmp(&b.confidence))?;
 
     let cx = 0.5 * (best.bbox_norm[0] + best.bbox_norm[2]);
