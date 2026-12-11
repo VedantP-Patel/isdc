@@ -102,6 +102,8 @@ struct HudShaderUniforms {
     _pad2: f32,
     _pad3: f32,
     _pad4: f32,
+    _pad5: f32,
+    _pad6: f32,
 }
 
 struct HudShaderResources {
@@ -700,6 +702,8 @@ impl eframe::App for GcsApp {
                             _pad2: 0.0,
                             _pad3: 0.0,
                             _pad4: 0.0,
+                            _pad5: 0.0,
+                            _pad6: 0.0,
                         };
 
                         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
