@@ -76,9 +76,10 @@ pub struct Calibration3DState {
     pub rc_max: [u16; 8],
     pub esc_cal_step: usize,
     pub motor_test_pct: [f32; 4],
-    pub motor_spin_phase: f32,
+    pub motor_spin_phases: [f32; 4],
     pub mode_names: [&'static str; 6],
     pub pid_p: f32,
+    pub pid_i: f32,
     pub pid_d: f32,
 }
 
@@ -106,9 +107,10 @@ impl Default for Calibration3DState {
             rc_max: [1900; 8],
             esc_cal_step: 0,
             motor_test_pct: [0.0; 4],
-            motor_spin_phase: 0.0,
+            motor_spin_phases: [0.0; 4],
             mode_names: ["Stabilize", "AltHold", "Loiter", "RTL", "Auto", "Land"],
             pid_p: 0.14,
+            pid_i: 0.10,
             pid_d: 0.04,
         }
     }
@@ -198,7 +200,7 @@ fn push_box_faces(
     }
 }
 
-/// Draws a true volumetric 3D shaded quadcopter (fuselage, camera pod, LiPo pack, skids, motor bells, spinning rotor discs).
+/// Draws a true volumetric 3D shaded quadcopter with accurate ArduPilot Quad-X CW/CCW rotor rotation.
 pub fn draw_3d_quadcopter(
     p: &egui::Painter,
     rect: egui::Rect,
@@ -207,7 +209,7 @@ pub fn draw_3d_quadcopter(
     yaw: f32,
     cam_pitch: f32,
     cam_yaw: f32,
-    spin_phase: f32,
+    motor_phases: [f32; 4],
 ) {
     p.rect_filled(rect, 10.0, theme::BG_CANVAS);
     p.rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
@@ -252,14 +254,15 @@ pub fn draw_3d_quadcopter(
     push_box_faces(&mut faces, [-0.34, -0.25, -0.37], [0.34, -0.19, -0.33], roll, pitch, yaw, cam_pitch, cam_yaw, c, scale, [130, 142, 160]);
     push_box_faces(&mut faces, [-0.34, 0.19, -0.37], [0.34, 0.25, -0.33], roll, pitch, yaw, cam_pitch, cam_yaw, c, scale, [130, 142, 160]);
 
-    // 4 Motor Bells at Quad-X Arm Tips
+    // 4 Motor Bells at ArduPilot Quad-X Arm Tips:
+    // M1 = Front-Right (CCW +1), M2 = Rear-Left (CCW +1), M3 = Front-Left (CW -1), M4 = Rear-Right (CW -1)
     let arms = [
-        ([0.74_f32, 0.74, 0.04], "M1", theme::ACCENT_LIME),
-        ([-0.74, -0.74, 0.04], "M2", theme::SEMANTIC_MESH),
-        ([-0.74, 0.74, 0.04], "M3", theme::ACCENT_LIME),
-        ([0.74, -0.74, 0.04], "M4", theme::SEMANTIC_MESH),
+        ([0.74_f32, -0.74, 0.04], "M1 CCW", 1.0_f32, theme::ACCENT_LIME),
+        ([-0.74, 0.74, 0.04], "M2 CCW", 1.0_f32, theme::ACCENT_LIME),
+        ([0.74, 0.74, 0.04], "M3 CW", -1.0_f32, theme::SEMANTIC_MESH),
+        ([-0.74, -0.74, 0.04], "M4 CW", -1.0_f32, theme::SEMANTIC_MESH),
     ];
-    for &(arm, _, _) in &arms {
+    for &(arm, _, _, _) in &arms {
         let bell_col = if arm[0] > 0.0 { [200, 232, 72] } else { [56, 189, 248] };
         push_box_faces(
             &mut faces,
@@ -278,7 +281,7 @@ pub fn draw_3d_quadcopter(
 
     // Draw Arms first (behind/inside), then Z-sorted faces
     let (orig, _) = cam_project(rotate_vec([0.0, 0.0, 0.0], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
-    for &(arm, _, _) in &arms {
+    for &(arm, _, _, _) in &arms {
         let (end_p, _) = cam_project(rotate_vec(arm, roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
         p.line_segment([orig, end_p], egui::Stroke::new(4.5_f32, egui::Color32::from_rgb(175, 185, 200)));
     }
@@ -288,8 +291,9 @@ pub fn draw_3d_quadcopter(
         p.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::new(0.8_f32, stroke_col)));
     }
 
-    // 3D Spinning Rotor Discs + Blur Sweep + Labels
-    for &(arm, m_lbl, col) in &arms {
+    // 3D Spinning Rotor Discs + True CW/CCW Blade Rotation + Labels
+    for (m_idx, &(arm, m_lbl, dir, col)) in arms.iter().enumerate() {
+        let phase = motor_phases[m_idx] * dir;
         let mut ring = Vec::with_capacity(21);
         for k in 0..=20 {
             let a = (k as f32 / 20.0) * std::f32::consts::TAU;
@@ -302,8 +306,8 @@ pub fn draw_3d_quadcopter(
             egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
             egui::Stroke::new(1.4_f32, col),
         ));
-        let (b0, _) = cam_project(rotate_vec([arm[0] + spin_phase.cos() * 0.31, arm[1] + spin_phase.sin() * 0.31, arm[2] + 0.11], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
-        let (b1, _) = cam_project(rotate_vec([arm[0] - spin_phase.cos() * 0.31, arm[1] - spin_phase.sin() * 0.31, arm[2] + 0.11], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
+        let (b0, _) = cam_project(rotate_vec([arm[0] + phase.cos() * 0.31, arm[1] + phase.sin() * 0.31, arm[2] + 0.11], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
+        let (b1, _) = cam_project(rotate_vec([arm[0] - phase.cos() * 0.31, arm[1] - phase.sin() * 0.31, arm[2] + 0.11], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
         p.line_segment([b0, b1], egui::Stroke::new(2.2_f32, col));
         let (lbl_p, _) = cam_project(rotate_vec([arm[0], arm[1], arm[2] + 0.24], roll, pitch, yaw), cam_pitch, cam_yaw, c, scale);
         p.text(lbl_p, egui::Align2::CENTER_CENTER, m_lbl, egui::FontId::monospace(9.5), col);
@@ -405,8 +409,8 @@ pub fn draw_dual_stick_gimbals(p: &egui::Painter, rect: egui::Rect, ch: &[u16; 8
     }
 }
 
-/// Animated PID Step-Response Curve (Critically-damped target vs Tuned P/D response).
-pub fn draw_pid_step_response(p: &egui::Painter, rect: egui::Rect, pid_p: f32, pid_d: f32, time_sec: f32) {
+/// Animated PID Step-Response Curve (Full P + I + D closed-loop simulation).
+pub fn draw_pid_step_response(p: &egui::Painter, rect: egui::Rect, pid_p: f32, pid_i: f32, pid_d: f32, time_sec: f32) {
     p.rect_filled(rect, 10.0, theme::BG_CANVAS);
     p.rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
 
@@ -415,19 +419,25 @@ pub fn draw_pid_step_response(p: &egui::Painter, rect: egui::Rect, pid_p: f32, p
     let target_y = inner.top() + inner.height() * 0.25;
     p.line_segment([egui::pos2(inner.left(), target_y), egui::pos2(inner.right(), target_y)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 90)));
 
-    let omega = (6.0 + pid_p * 55.0).clamp(4.0, 18.0);
-    let zeta = (0.35 + pid_d * 11.0).clamp(0.25, 1.35);
+    // Discrete-time PID + 2nd-order airframe simulation (shows P rise, I steady-state elimination, D damping)
+    let dt_sim = 0.015_f32;
+    let mut y_val = 0.0_f32;
+    let mut vel = 0.0_f32;
+    let mut integ = 0.0_f32;
+    let mut prev_err = 1.0_f32;
     let mut pts = Vec::with_capacity(81);
     for i in 0..=80 {
-        let t = (i as f32 / 80.0) * 1.2;
-        let resp = if zeta < 1.0 {
-            let wd = omega * (1.0 - zeta * zeta).sqrt();
-            1.0 - (-zeta * omega * t).exp() * ((wd * t).cos() + (zeta * omega / wd) * (wd * t).sin())
-        } else {
-            1.0 - (-omega * t).exp() * (1.0 + omega * t)
-        };
+        let err = 1.0 - y_val;
+        integ = (integ + err * dt_sim).clamp(-2.0, 2.0);
+        let deriv = (err - prev_err) / dt_sim;
+        prev_err = err;
+        let u = pid_p * 65.0 * err + pid_i * 45.0 * integ + pid_d * 18.0 * deriv;
+        let accel = (u - 2.2 * vel) * 4.5;
+        vel += accel * dt_sim;
+        y_val += vel * dt_sim;
+
         let x = inner.left() + (i as f32 / 80.0) * inner.width();
-        let y = inner.bottom() - resp.clamp(0.0, 1.35) * (inner.height() * 0.75);
+        let y = inner.bottom() - y_val.clamp(0.0, 1.35) * (inner.height() * 0.75);
         pts.push(egui::pos2(x, y));
     }
     p.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.4_f32, theme::ACCENT_LIME)));
