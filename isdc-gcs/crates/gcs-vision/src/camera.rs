@@ -2,7 +2,7 @@
 
 use crate::phone_bridge::LiveFrame;
 use nokhwa::pixel_format::RgbAFormat;
-use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 use nokhwa::Camera;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,16 +14,25 @@ pub fn spawn_laptop_webcam(index: u32) -> Arc<Mutex<Option<Arc<LiveFrame>>>> {
     thread::Builder::new()
         .name("gcs-laptop-webcam".to_string())
         .spawn(move || {
-            let hd_fps_req = RequestedFormat::new::<RgbAFormat>(
-                RequestedFormatType::HighestFrameRate(30),
-            );
             let max_fps_req = RequestedFormat::new::<RgbAFormat>(
                 RequestedFormatType::AbsoluteHighestFrameRate,
             );
-            let mut cam = Camera::new(CameraIndex::Index(index), hd_fps_req)
-                .or_else(|_| Camera::new(CameraIndex::Index(index), max_fps_req))
-                .ok();
+            let mut cam = Camera::new(CameraIndex::Index(index), max_fps_req).ok();
             let Some(ref mut cam) = cam else { return };
+            // Pick highest resolution (720p/1080p) that still supports >=25 FPS, preferring MJPEG
+            if let Ok(formats) = cam.compatible_camera_formats() {
+                let best: Option<CameraFormat> = formats
+                    .into_iter()
+                    .filter(|f| f.frame_rate() >= 25)
+                    .max_by_key(|f| {
+                        let px = (f.width() as u64) * (f.height() as u64);
+                        let mjpg_bonus = if f.format() == FrameFormat::MJPEG { 1u64 } else { 0u64 };
+                        (px, f.frame_rate() as u64, mjpg_bonus)
+                    });
+                if let Some(fmt) = best {
+                    let _ = cam.set_camera_format(fmt);
+                }
+            }
             if cam.open_stream().is_err() {
                 return;
             }

@@ -480,7 +480,7 @@ fn main() -> eframe::Result<()> {
             .with_title("ISDC 2027 Elastic Mesh GCS"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
             desired_maximum_frame_latency: Some(1),
             ..Default::default()
         },

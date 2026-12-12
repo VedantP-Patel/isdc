@@ -76,9 +76,9 @@ const vid = document.getElementById('vid');
 const cvs = document.getElementById('cvs');
 const ctx = cvs.getContext('2d', { alpha: false });
 const modes = [
-  { name: '720p60 FAST', maxW: 1280, minGap: 0, q: 0.80 },
-  { name: 'MAX NATIVE (1080p60)', maxW: 1920, minGap: 0, q: 0.84 },
-  { name: '540p30 ECO', maxW: 960, minGap: 33, q: 0.76 }
+  { name: '720p60 FAST', maxW: 1280, minGap: 0, q: 0.88 },
+  { name: 'MAX NATIVE (1080p60)', maxW: 1920, minGap: 0, q: 0.90 },
+  { name: '540p30 ECO', maxW: 960, minGap: 33, q: 0.80 }
 ];
 let modeIdx = 0;
 hdBtn.onclick = () => {

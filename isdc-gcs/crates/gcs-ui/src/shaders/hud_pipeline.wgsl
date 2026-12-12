@@ -1,4 +1,4 @@
-// WGPU Shader Pass: 6 Dual-Cam Layouts + 12-Tap Sub-Texel EASU + Luma-Adaptive RCAS + Early-Out
+// WGPU Shader Pass 2: Dual-Cam Composite + Offscreen SR Sample + LS1/NIS + Anime4K DoG + Compare Wipe
 
 struct HudUniforms {
     time_sec: f32,
@@ -16,19 +16,25 @@ struct HudUniforms {
     has_cam1: f32,
     has_cam2: f32,
     layout_mode: f32,     // 0=PiP, 1=SplitH, 2=SplitV, 3=Focus70/30, 4=Cam1Only, 5=Cam2Only
-    upscaler_mode: f32,   // 0=Linear, 1=RCAS, 2=12-Tap EASU+RCAS
+    upscaler_mode: f32,   // 0=Linear, 1=RCAS, 2=EASU+RCAS, 3=Anime4K DoG, 4=LS1/NIS
     vision_lut_mode: f32, // 0=TrueColor, 1=CamoEdgeBoost, 2=Ironbow, 3=NightAmp
-    _pad2: f32,
-    _pad3: f32,
-    _pad4: f32,
-    _pad5: f32,
-    _pad6: f32,
+    frame_gen_alpha: f32, // 0..1 quantized 2x/3x/4x or continuous Panel Sync
+    frame_gen_on: f32,    // 1.0 when GPU motion-compensated Frame Gen is active
+    super_res_scale: f32, // 1.0, 1.5, 2.0
+    compare_wipe: f32,    // > 0.01 renders Left=Raw Linear vs Right=SVGF+TSR+SuperRes+FG
+    denoise_level: f32,
+    tsr_enabled: f32,
+    tsr_reset: f32,
+    wb_r_gain: f32,
+    wb_b_gain: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: HudUniforms;
 @group(0) @binding(1) var cam1_tex: texture_2d<f32>;
 @group(0) @binding(2) var cam2_tex: texture_2d<f32>;
 @group(0) @binding(3) var cam_samp: sampler;
+@group(0) @binding(4) var cam1_prev_tex: texture_2d<f32>;
+@group(0) @binding(5) var cam1_sr_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -54,7 +60,7 @@ fn mars_fallback(uv: vec2<f32>, t: f32) -> vec3<f32> {
 
 fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
     let c = textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
-    if (u.upscaler_mode < 0.5 || sharp <= 0.01) {
+    if (u.upscaler_mode < 0.5) {
         return c;
     }
     let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
@@ -65,28 +71,160 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     let luma_w = vec3<f32>(0.299, 0.587, 0.114);
     let local_contrast = abs(dot(n - s, luma_w)) + abs(dot(e - w, luma_w));
+    let mn = min(c, min(min(n, s), min(e, w)));
+    let mx = max(c, max(max(n, s), max(e, w)));
+
+    if (u.upscaler_mode > 3.5) {
+        // LS1 / NVIDIA Image Scaling (NIS) Directional Sharpening
+        let nw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb;
+        let ne = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, -texel.y), 0.0).rgb;
+        let sw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-texel.x, texel.y), 0.0).rgb;
+        let se = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(texel.x, texel.y), 0.0).rgb;
+        let gx = dot(e - w, luma_w);
+        let gy = dot(s - n, luma_w);
+        let dl = dot(se - nw, luma_w);
+        let dr = dot(sw - ne, luma_w);
+        let edge_mag = length(vec2<f32>(gx, gy)) + 0.5 * length(vec2<f32>(dl, dr));
+        let ring = (n + s + e + w) * 0.17 + (nw + ne + sw + se) * 0.08;
+        let weight = (0.95 + sharp * 1.65) * smoothstep(0.015, 0.12, edge_mag);
+        return clamp(c + (c - ring) * weight, max(vec3<f32>(0.0), mn * 0.94), min(vec3<f32>(1.0), mx * 1.06));
+    }
+
+    if (u.upscaler_mode > 2.5) {
+        // Anime4K-WGSL: Clamp_Highlights + Multi-Radius Deblur_DoG
+        let luma = dot(c, luma_w);
+        let hl_clamp = select(1.0, 0.92 / max(luma, 0.001), luma > 0.92);
+        let c_clamped = c * mix(1.0, hl_clamp, 0.50);
+        let wide = texel * 2.2;
+        let nw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-wide.x, -wide.y), 0.0).rgb;
+        let ne = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(wide.x, -wide.y), 0.0).rgb;
+        let sw = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(-wide.x, wide.y), 0.0).rgb;
+        let se = textureSampleLevel(tex, cam_samp, tuv + vec2<f32>(wide.x, wide.y), 0.0).rgb;
+        let gauss_tight = c_clamped * 0.44 + (n + s + e + w) * 0.14;
+        let gauss_wide = c_clamped * 0.18 + (n + s + e + w) * 0.115 + (nw + ne + sw + se) * 0.09;
+        let dog = gauss_tight - gauss_wide;
+        let gate = smoothstep(0.015, 0.10, local_contrast);
+        return clamp(c_clamped + dog * (1.45 + sharp * 1.65) * gate, max(vec3<f32>(0.0), mn * 0.93), min(vec3<f32>(1.0), mx * 1.07));
+    }
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        // Sub-texel Catmull-Rom / Lanczos-style EASU negative-lobe edge reconstruction
         let f = fract(tuv * vec2<f32>(max(dims, vec2<u32>(1u))) - 0.5);
-        let sub_w = 1.0 - abs(f.x - 0.5) * 0.5 - abs(f.y - 0.5) * 0.5;
+        let sub_w = 1.0 - abs(f.x - 0.5) * 0.4 - abs(f.y - 0.5) * 0.4;
         let gx = abs(dot(e - w, luma_w));
         let gy = abs(dot(s - n, luma_w));
         let dir_avg = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
         let ring = (n + s + e + w) * 0.25;
-        base = clamp(c + (c - ring) * (0.28 * sub_w) + (dir_avg - c) * 0.18, vec3<f32>(0.0), vec3<f32>(1.0));
+        base = clamp(c + (c - ring) * (0.42 * sub_w) + (dir_avg - c) * 0.24, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // Crisp halo-free RCAS (0.85 gain so upscaled detail is clearly visible)
-    let edge_gate = smoothstep(0.015, 0.10, local_contrast);
-    let mn = min(c, min(min(n, s), min(e, w)));
-    let mx = max(c, max(max(n, s), max(e, w)));
+    let edge_gate = smoothstep(0.04, 0.16, local_contrast);
     let high_pass = base * 4.0 - (n + s + e + w);
-    return clamp(base + high_pass * (sharp * 0.85 * (0.35 + 0.65 * edge_gate)), mn * 0.92, mx * 1.05);
+    let gain = 0.18 + sharp * 0.52;
+    return clamp(base + high_pass * (gain * edge_gate), mn, mx);
 }
 
-fn contain_sample(tex: texture_2d<f32>, uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool) -> vec3<f32> {
+fn sample_bicubic_clean(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>) -> vec3<f32> {
+    let tex_size = vec2<f32>(max(dims, vec2<u32>(1u)));
+    let pos = tuv * tex_size - 0.5;
+    let f = fract(pos);
+    let tc = (floor(pos) + 0.5) / tex_size;
+    let texel = 1.0 / tex_size;
+    let uv_min = vec2<f32>(0.001);
+    let uv_max = vec2<f32>(0.999);
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let off12 = w2 / max(w12, vec2<f32>(1e-5));
+    let p0 = clamp(tc - texel, uv_min, uv_max);
+    let p12 = clamp(tc + off12 * texel, uv_min, uv_max);
+    let p3 = clamp(tc + 2.0 * texel, uv_min, uv_max);
+
+    let c_center = textureSampleLevel(tex, cam_samp, clamp(tuv, uv_min, uv_max), 0.0).rgb;
+    let n = textureSampleLevel(tex, cam_samp, clamp(tuv + vec2<f32>(0.0, -texel.y), uv_min, uv_max), 0.0).rgb;
+    let s = textureSampleLevel(tex, cam_samp, clamp(tuv + vec2<f32>(0.0, texel.y), uv_min, uv_max), 0.0).rgb;
+    let e = textureSampleLevel(tex, cam_samp, clamp(tuv + vec2<f32>(texel.x, 0.0), uv_min, uv_max), 0.0).rgb;
+    let w = textureSampleLevel(tex, cam_samp, clamp(tuv + vec2<f32>(-texel.x, 0.0), uv_min, uv_max), 0.0).rgb;
+    let mn = min(c_center, min(min(n, s), min(e, w)));
+    let mx = max(c_center, max(max(n, s), max(e, w)));
+
+    let r0 = textureSampleLevel(tex, cam_samp, vec2<f32>(p12.x, p0.y), 0.0).rgb * w12.x * w0.y;
+    let r1 = (textureSampleLevel(tex, cam_samp, vec2<f32>(p0.x, p12.y), 0.0).rgb * w0.x
+            + textureSampleLevel(tex, cam_samp, vec2<f32>(p12.x, p12.y), 0.0).rgb * w12.x
+            + textureSampleLevel(tex, cam_samp, vec2<f32>(p3.x, p12.y), 0.0).rgb * w3.x) * w12.y;
+    let r2 = textureSampleLevel(tex, cam_samp, vec2<f32>(p12.x, p3.y), 0.0).rgb * w12.x * w3.y;
+    let norm = w12.x * w0.y + (w0.x + w12.x + w3.x) * w12.y + w12.x * w3.y;
+    return clamp((r0 + r1 + r2) / max(norm, 1e-4), mn, mx);
+}
+
+fn sample_cam1_fg(tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
+    let curr = fsr_easu_rcas(cam1_tex, tuv, dims, sharp);
+    if (u.frame_gen_on < 0.5) {
+        return curr;
+    }
+    let texel = 1.0 / vec2<f32>(max(dims, vec2<u32>(1u)));
+    let uv_min = vec2<f32>(0.001);
+    let uv_max = vec2<f32>(0.999);
+    let p_c = textureSampleLevel(cam1_prev_tex, cam_samp, tuv, 0.0).rgb;
+    var best_mv = vec2<f32>(0.0);
+    var best_d = length(curr - p_c);
+
+    // Scale 1 (Coarse): ±14 texels for fast drone/camera pans
+    let c_step = texel * 14.0;
+    let c0 = vec2<f32>(c_step.x, 0.0);
+    let dc0 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + c0, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - c0, uv_min, uv_max), 0.0).rgb);
+    if (dc0 < best_d) { best_d = dc0; best_mv = c0; }
+
+    let c1 = vec2<f32>(-c_step.x, 0.0);
+    let dc1 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + c1, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - c1, uv_min, uv_max), 0.0).rgb);
+    if (dc1 < best_d) { best_d = dc1; best_mv = c1; }
+
+    let c2 = vec2<f32>(0.0, c_step.y);
+    let dc2 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + c2, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - c2, uv_min, uv_max), 0.0).rgb);
+    if (dc2 < best_d) { best_d = dc2; best_mv = c2; }
+
+    let c3 = vec2<f32>(0.0, -c_step.y);
+    let dc3 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + c3, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - c3, uv_min, uv_max), 0.0).rgb);
+    if (dc3 < best_d) { best_d = dc3; best_mv = c3; }
+
+    // Scale 2 (Fine): ±3 texels around coarse flow
+    let f_step = texel * 3.0;
+    let f0 = best_mv + vec2<f32>(f_step.x, 0.0);
+    let df0 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + f0, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - f0, uv_min, uv_max), 0.0).rgb);
+    if (df0 < best_d) { best_d = df0; best_mv = f0; }
+
+    let f1 = best_mv + vec2<f32>(-f_step.x, 0.0);
+    let df1 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + f1, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - f1, uv_min, uv_max), 0.0).rgb);
+    if (df1 < best_d) { best_d = df1; best_mv = f1; }
+
+    let f2 = best_mv + vec2<f32>(0.0, f_step.y);
+    let df2 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + f2, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - f2, uv_min, uv_max), 0.0).rgb);
+    if (df2 < best_d) { best_d = df2; best_mv = f2; }
+
+    let f3 = best_mv + vec2<f32>(0.0, -f_step.y);
+    let df3 = length(textureSampleLevel(cam1_tex, cam_samp, clamp(tuv + f3, uv_min, uv_max), 0.0).rgb
+                   - textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - f3, uv_min, uv_max), 0.0).rgb);
+    if (df3 < best_d) { best_d = df3; best_mv = f3; }
+
+    // Relaxed occlusion mask: tolerates indoor webcam compression jitter without ghosting
+    let occ = exp(-max(best_d - 0.035, 0.0) * 3.5);
+    let a = clamp(u.frame_gen_alpha, 0.0, 1.0);
+    let prev_w = textureSampleLevel(cam1_prev_tex, cam_samp, clamp(tuv - best_mv * a, uv_min, uv_max), 0.0).rgb;
+    let curr_w = fsr_easu_rcas(cam1_tex, clamp(tuv + best_mv * (1.0 - a), uv_min, uv_max), dims, sharp);
+    let interp = mix(prev_w, curr_w, a);
+    return mix(curr, interp, occ);
+}
+
+fn contain_sample(tex: texture_2d<f32>, uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool, is_cam1: bool, screen_x: f32) -> vec3<f32> {
     let dims = textureDimensions(tex);
     let tex_aspect = f32(max(dims.x, 1u)) / f32(max(dims.y, 1u));
     var out_uv = uv;
@@ -99,24 +237,30 @@ fn contain_sample(tex: texture_2d<f32>, uv: vec2<f32>, box_aspect: f32, sharp: f
         return vec3<f32>(0.03, 0.04, 0.06);
     }
     let tuv = clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+    if (is_cam1) {
+        if (u.compare_wipe > 0.01 && screen_x < u.compare_wipe) {
+            return textureSampleLevel(cam1_tex, cam_samp, tuv, 0.0).rgb;
+        }
+        return textureSampleLevel(cam1_sr_tex, cam_samp, tuv, 0.0).rgb;
+    }
     if (fast_pip) {
         return textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
     }
     return fsr_easu_rcas(tex, tuv, dims, sharp);
 }
 
-fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
+fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32, screen_x: f32) -> vec3<f32> {
     if (u.has_cam1 < 0.5) {
         return mars_fallback(uv, u.time_sec);
     }
-    return contain_sample(cam1_tex, uv, box_aspect, sharp, false);
+    return contain_sample(cam1_tex, uv, box_aspect, sharp, false, true, screen_x);
 }
 
 fn sample_cam2(uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool) -> vec3<f32> {
     if (u.has_cam2 < 0.5) {
         return vec3<f32>(0.06, 0.08, 0.11);
     }
-    return contain_sample(cam2_tex, uv, box_aspect, sharp, fast_pip);
+    return contain_sample(cam2_tex, uv, box_aspect, sharp, fast_pip, false, 1.0);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -146,8 +290,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             } else {
                 let local_uv = (uv - l_min) / (l_max - l_min);
                 let roi_uv = clamp(mix(u.loupe_roi.xy, u.loupe_roi.zw, local_uv), vec2<f32>(0.001), vec2<f32>(0.999));
-                let dims = textureDimensions(cam1_tex);
-                col = fsr_easu_rcas(cam1_tex, roi_uv, dims, u.rcas_sharpness * 1.25);
+                // Clean Single-Pass 16-Tap Catmull-Rom Bicubic directly on cam1_sr_tex (zero double-sharpen confetti!)
+                let sr_dims = textureDimensions(cam1_sr_tex);
+                col = sample_bicubic_clean(cam1_sr_tex, roi_uv, sr_dims);
             }
         }
     }
@@ -173,7 +318,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (!in_overlay) {
         if (m == 1) {
             if (uv.x < 0.499) {
-                col = sample_cam1(vec2<f32>(uv.x * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness);
+                col = sample_cam1(vec2<f32>(uv.x * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness, uv.x);
             } else if (uv.x > 0.501) {
                 col = sample_cam2(vec2<f32>((uv.x - 0.5) * 2.0, uv.y), aspect * 0.5, u.rcas_sharpness, false);
             } else {
@@ -181,7 +326,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         } else if (m == 2) {
             if (uv.y < 0.498) {
-                col = sample_cam1(vec2<f32>(uv.x, uv.y * 2.0), aspect * 2.0, u.rcas_sharpness);
+                col = sample_cam1(vec2<f32>(uv.x, uv.y * 2.0), aspect * 2.0, u.rcas_sharpness, uv.x);
             } else if (uv.y > 0.502) {
                 col = sample_cam2(vec2<f32>(uv.x, (uv.y - 0.5) * 2.0), aspect * 2.0, u.rcas_sharpness, false);
             } else {
@@ -189,7 +334,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         } else if (m == 3) {
             if (uv.x < 0.699) {
-                col = sample_cam1(vec2<f32>(uv.x / 0.7, uv.y), aspect * 0.7, u.rcas_sharpness);
+                col = sample_cam1(vec2<f32>(uv.x / 0.7, uv.y), aspect * 0.7, u.rcas_sharpness, uv.x);
             } else if (uv.x > 0.701) {
                 col = sample_cam2(vec2<f32>((uv.x - 0.7) / 0.3, uv.y), aspect * 0.3, u.rcas_sharpness, false);
             } else {
@@ -198,7 +343,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else if (m == 5) {
             col = sample_cam2(uv, aspect, u.rcas_sharpness, false);
         } else {
-            col = sample_cam1(uv, aspect, u.rcas_sharpness);
+            col = sample_cam1(uv, aspect, u.rcas_sharpness, uv.x);
+        }
+
+        if (u.compare_wipe > 0.01 && abs(uv.x - u.compare_wipe) < 0.0018) {
+            col = vec3<f32>(0.85, 0.98, 0.30);
         }
 
         // GPU Vision LUTs (0=TrueColor, 1=Camo Edge-Boost, 2=Ironbow False-Color, 3=Night-Amp)

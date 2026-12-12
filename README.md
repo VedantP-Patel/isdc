@@ -34,6 +34,7 @@ isdc/
 ├── isdc_core/                       # Shared strictly read-only core
 │   ├── perception/                  # Quality filter, tiler, Stage 1 search/fusion, Stage 2 WGS 84 identify
 │   └── hardware/                    # DualCameraCapture, ReadOnly MAVLinkReader, ESPSensorBridge, BatteryMonitor
+├── isdc-gcs/                        # Self-contained Rust + WGPU Compute/TSR + egui Elastic Mesh GCS (`isdc-gcs.exe`)
 ├── isdc_competition/                # ISDC 2027 Competition Mode (0 FC writes)
 │   ├── pipeline.py                  # Dual-camera Nadir+FPV pipeline & event bookmarking
 │   ├── pilot_hud.py                 # Constant AGL <=25ft, PiP/Split HUD, 30cm drop reticle, ESP/Battery badges
