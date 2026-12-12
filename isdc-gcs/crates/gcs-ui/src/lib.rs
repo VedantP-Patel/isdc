@@ -1457,35 +1457,48 @@ impl eframe::App for GcsApp {
                         );
                         p.rect_stroke(map_rect, 3.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70)));
 
-                        // 50m Survey Ring & Drone Chevron + Heading Cone
+                        // 50m Survey Ring & Drone Chevron + Heading Cone (clipped cleanly inside map_rect)
+                        let mp = p.with_clip_rect(map_rect);
                         let mc = map_rect.center();
                         let mpp = (meters_per_pixel(snap.telemetry.gps_lat, self.map_zoom).max(0.05) as f32) / map_scale.max(0.4);
                         let r_50m = (50.0 / mpp).clamp(12.0, 58.0);
-                        p.circle_stroke(mc, r_50m, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 120)));
+                        mp.circle_stroke(mc, r_50m, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 130)));
 
                         let chevron_yaw = if self.map_nose_up { 0.0 } else { snap.telemetry.yaw_rad };
                         let rot = |v: egui::Vec2| -> egui::Pos2 {
                             mc + egui::vec2(v.x * chevron_yaw.cos() - v.y * chevron_yaw.sin(), v.x * chevron_yaw.sin() + v.y * chevron_yaw.cos())
                         };
-                        p.add(egui::Shape::convex_polygon(
+                        mp.add(egui::Shape::convex_polygon(
                             vec![mc, rot(egui::vec2(-16.0, -34.0)), rot(egui::vec2(16.0, -34.0))],
-                            egui::Color32::from_rgba_unmultiplied(217, 249, 77, 45),
+                            egui::Color32::from_rgba_unmultiplied(217, 249, 77, 50),
                             egui::Stroke::NONE,
                         ));
-                        p.add(egui::Shape::convex_polygon(
+                        mp.add(egui::Shape::convex_polygon(
                             vec![rot(egui::vec2(0.0, -9.0)), rot(egui::vec2(7.0, 7.0)), rot(egui::vec2(0.0, 3.0)), rot(egui::vec2(-7.0, 7.0))],
                             theme::ACCENT_LIME,
                             egui::Stroke::new(1.2_f32, theme::BG_DOCK),
                         ));
+                        p.rect_stroke(map_rect, 3.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 85)));
 
-                        // Top-left Mode/Style badge & North/Nose-Lock pill
-                        p.text(
-                            map_rect.min + egui::vec2(6.0, 5.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("{} • {}", self.map_style.label().to_uppercase(), if self.offline_only { "OFFLINE" } else { "ONLINE" }),
-                            egui::FontId::monospace(9.0),
-                            theme::ACCENT_LIME,
+                        // Top-left Mode/Style pill with dark backing (legible over bright Satellite tiles)
+                        let has_real_gps = snap.mavlink_packets > 0
+                            || (snap.telemetry.gps_lat - 12.8231).abs() > 1e-4
+                            || (snap.telemetry.gps_lon - 77.5102).abs() > 1e-4;
+                        let map_badge = format!(
+                            "{} • {}",
+                            self.map_style.label().to_uppercase(),
+                            if self.offline_only {
+                                "OFFLINE"
+                            } else if has_real_gps {
+                                "GPS OK"
+                            } else {
+                                "NO GPS"
+                            }
                         );
+                        let badge_galley = p.layout_no_wrap(map_badge.clone(), egui::FontId::monospace(8.5), theme::ACCENT_LIME);
+                        let badge_bg = egui::Rect::from_min_size(map_rect.min + egui::vec2(4.0, 4.0), badge_galley.size() + egui::vec2(8.0, 4.0));
+                        p.rect_filled(badge_bg, 3.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 200));
+                        p.galley(badge_bg.min + egui::vec2(4.0, 2.0), badge_galley, if has_real_gps || self.offline_only { theme::ACCENT_LIME } else { theme::SEMANTIC_WARN });
                         p.rect_filled(n_pill, 3.0, theme::BG_DOCK);
                         p.rect_stroke(n_pill, 3.0, egui::Stroke::new(1.0_f32, if self.map_nose_up { theme::ACCENT_LIME } else { theme::BORDER_HAIRLINE }));
                         p.text(
@@ -1495,6 +1508,13 @@ impl eframe::App for GcsApp {
                             egui::FontId::monospace(9.0),
                             if self.map_nose_up { theme::ACCENT_LIME } else { egui::Color32::WHITE },
                         );
+
+                        // GTA-6 Bottom Dual Micro-Bars with dark backing strip
+                        let bar_strip = egui::Rect::from_min_max(
+                            egui::pos2(map_rect.left() + 1.0, map_rect.bottom() - 9.0),
+                            egui::pos2(map_rect.right() - 1.0, map_rect.bottom() - 1.0),
+                        );
+                        p.rect_filled(bar_strip, 0.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 190));
 
                         // GTA-6 Bottom Dual Micro-Bars (Battery % + LoRa/AGL)
                         let bar_y = map_rect.bottom() - 6.0;

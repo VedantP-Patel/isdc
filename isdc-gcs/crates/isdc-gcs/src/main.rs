@@ -189,7 +189,6 @@ fn main() -> eframe::Result<()> {
             let mut panel_hz = query_display_refresh_hz();
 
             let mut home_alt_m: Option<f32> = None;
-            let mut home_alt_m: Option<f32> = None;
             loop {
                 while let Ok(p) = pwr_rx.try_recv() {
                     power_profile = p;

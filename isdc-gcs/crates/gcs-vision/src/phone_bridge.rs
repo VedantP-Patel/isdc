@@ -21,6 +21,7 @@ pub struct PhoneSensorPacket {
     pub lon: Option<f64>,
     pub alt_m: Option<f32>,
     pub speed_mps: Option<f32>,
+    pub gps_fix: Option<bool>,
     pub battery_pct: Option<u8>,
     pub charging: Option<bool>,
 }
@@ -79,7 +80,7 @@ hdBtn.onclick = () => {
   hdMode = !hdMode;
   hdBtn.innerText = hdMode ? "MODE: 720p20 HD (Tap for 540p30)" : "MODE: 540p30 FAST (Tap for 720p20)";
 };
-let sensor = { roll_deg:0, pitch_deg:0, yaw_deg:0, ax:0, ay:0, az:9.8, lat:null, lon:null, alt_m:null, speed_mps:null, battery_pct:null, charging:null };
+let sensor = { roll_deg:0, pitch_deg:0, yaw_deg:0, ax:0, ay:0, az:9.8, lat:null, lon:null, alt_m:null, speed_mps:null, gps_fix:false, battery_pct:null, charging:null };
 
 btn.onclick = async () => {
   btn.disabled = true;
@@ -106,7 +107,8 @@ btn.onclick = async () => {
       sensor.lon = p.coords.longitude;
       sensor.alt_m = p.coords.altitude;
       sensor.speed_mps = p.coords.speed;
-    }, ()=>{}, { enableHighAccuracy:true, maximumAge:500, timeout:5000 });
+      sensor.gps_fix = true;
+    }, () => { sensor.gps_fix = false; }, { enableHighAccuracy:true, maximumAge:500, timeout:5000 });
   }
   if (navigator.getBattery) {
     navigator.getBattery().then(b => {
@@ -149,7 +151,7 @@ btn.onclick = async () => {
   setInterval(() => {
     if (ws.readyState === 1 && ws.bufferedAmount < 16384) {
       ws.send(JSON.stringify(sensor));
-      stats.innerText = `${hdMode ? '720p' : '480p'} | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} Y:${sensor.yaw_deg.toFixed(1)} | Bat:${sensor.battery_pct ?? '--'}%`;
+      stats.innerText = `${hdMode ? '720p' : '480p'} | GPS:${sensor.gps_fix ? 'OK' : 'NO_FIX'} | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} | Bat:${sensor.battery_pct ?? '--'}%`;
     }
   }, 66);
 };
