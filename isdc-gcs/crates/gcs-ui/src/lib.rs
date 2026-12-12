@@ -1,6 +1,7 @@
 //! Layer 5 (UI): 1:1 Bento Cockpit WGPU/egui Tactical GCS (`gcs-ui`)
 
 pub mod anim;
+pub mod map_tiles;
 pub mod theme;
 
 use anim::{compute_drop_reticle_offset_m, SpringF32};
@@ -16,8 +17,10 @@ use gcs_vision::phone_bridge::LiveFrame;
 use gcs_vision::postprocess::build_mars_report;
 use gcs_vision::recorder::{BookmarkRecord, FlightRecorder};
 use gcs_vision::{compute_loupe_roi, VisionPipelineConfig};
+use map_tiles::{draw_slippy_map, enumerate_area_tiles, meters_per_pixel, MapStyle, MapTileManager};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use triple_buffer::Output;
@@ -339,6 +342,15 @@ pub struct GcsApp {
     fps_ema: f32,
     agl_history: VecDeque<f32>,
     vibe_history: VecDeque<f32>,
+    map_tiles: MapTileManager,
+    map_style: MapStyle,
+    offline_only: bool,
+    map_zoom: u8,
+    area_radius_m: f64,
+    area_max_zoom: u8,
+    map_center_lat: f64,
+    map_center_lon: f64,
+    map_follow_drone: bool,
 }
 
 impl GcsApp {
@@ -382,6 +394,15 @@ impl GcsApp {
             fps_ema: 60.0,
             agl_history: VecDeque::with_capacity(120),
             vibe_history: VecDeque::with_capacity(120),
+            map_tiles: MapTileManager::new("./isdc_map_cache"),
+            map_style: MapStyle::DarkTactical,
+            offline_only: false,
+            map_zoom: 17,
+            area_radius_m: 500.0,
+            area_max_zoom: 18,
+            map_center_lat: 12.8231,
+            map_center_lon: 77.5102,
+            map_follow_drone: true,
         }
     }
 }
@@ -545,6 +566,11 @@ impl eframe::App for GcsApp {
         self.last_frame = now;
 
         let snap = self.rx.read();
+        self.map_tiles.poll_ready(ctx);
+        if self.map_follow_drone {
+            self.map_center_lat = snap.telemetry.gps_lat;
+            self.map_center_lon = snap.telemetry.gps_lon;
+        }
         let inst_fps = (1.0 / dt).min(snap.panel_hz.max(30) as f32);
         self.fps_ema = self.fps_ema * 0.92 + inst_fps * 0.08;
 
@@ -643,17 +669,133 @@ impl eframe::App for GcsApp {
                     .show(ctx, |ui| {
                         ui.columns(2, |cols| {
                             bento_card().show(&mut cols[0], |ui| {
-                                ui.heading("Tactical 2D GPS & 50m Survey Map");
-                                let (map_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 360.0), egui::Sense::hover());
+                                ui.horizontal(|ui| {
+                                    ui.heading("Tactical Real Map & Offline Area");
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.selectable_label(self.offline_only, if self.offline_only { "OFFLINE ONLY" } else { "ONLINE + CACHE" }).clicked() {
+                                            self.offline_only = !self.offline_only;
+                                        }
+                                        if ui.button(format!("Style: {}", self.map_style.label())).clicked() {
+                                            self.map_style = self.map_style.next();
+                                        }
+                                        if ui.selectable_label(self.map_follow_drone, "Follow Drone").clicked() {
+                                            self.map_follow_drone = !self.map_follow_drone;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+
+                                let (map_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 370.0), egui::Sense::click_and_drag());
+                                if resp.dragged() {
+                                    self.map_follow_drone = false;
+                                    let d = resp.drag_delta();
+                                    let mpp = meters_per_pixel(self.map_center_lat, self.map_zoom);
+                                    let d_lat = (d.y as f64 * mpp) / 111_320.0;
+                                    let cos_lat = self.map_center_lat.to_radians().cos().abs().max(0.15);
+                                    let d_lon = (-d.x as f64 * mpp) / (111_320.0 * cos_lat);
+                                    self.map_center_lat = (self.map_center_lat + d_lat).clamp(-85.0, 85.0);
+                                    self.map_center_lon = (self.map_center_lon + d_lon).clamp(-180.0, 180.0);
+                                }
+                                if resp.hovered() {
+                                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                                    if scroll_y > 1.0 && self.map_zoom < 19 {
+                                        self.map_zoom += 1;
+                                    } else if scroll_y < -1.0 && self.map_zoom > 12 {
+                                        self.map_zoom -= 1;
+                                    }
+                                }
+
                                 let p = ui.painter_at(map_rect);
-                                p.rect_filled(map_rect, 8.0, theme::BG_CANVAS);
+                                draw_slippy_map(
+                                    ctx,
+                                    &p,
+                                    map_rect,
+                                    &mut self.map_tiles,
+                                    self.map_center_lat,
+                                    self.map_center_lon,
+                                    self.map_zoom,
+                                    self.map_style,
+                                    self.offline_only,
+                                );
+                                p.rect_stroke(map_rect, 4.0, egui::Stroke::new(1.2_f32, theme::BORDER_HAIRLINE));
+
+                                // Draw 50m survey circle + offline area preview box around map center
+                                let mpp = meters_per_pixel(self.map_center_lat, self.map_zoom).max(0.05) as f32;
                                 let c = map_rect.center();
-                                p.circle_stroke(c, 130.0, egui::Stroke::new(1.5_f32, theme::SEMANTIC_MESH));
-                                p.circle_stroke(c, 65.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
-                                p.circle_filled(c, 5.0, theme::SEMANTIC_SAFE);
-                                p.text(c + egui::vec2(8.0, -6.0), egui::Align2::LEFT_CENTER, "HOME / 50m SURVEY", egui::FontId::monospace(10.0), theme::SEMANTIC_MESH);
+                                let r_50m = (50.0 / mpp).clamp(8.0, 400.0);
+                                p.circle_stroke(c, r_50m, egui::Stroke::new(1.5_f32, theme::SEMANTIC_MESH));
+                                let half_area = ((self.area_radius_m as f32) / mpp).clamp(16.0, map_rect.width().min(map_rect.height()) * 0.48);
+                                let area_box = egui::Rect::from_center_size(c, egui::vec2(half_area * 2.0, half_area * 2.0));
+                                p.rect_stroke(area_box, 2.0, egui::Stroke::new(1.8_f32, theme::ACCENT_LIME));
+                                p.text(
+                                    area_box.min + egui::vec2(6.0, 4.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("OFFLINE AREA ({:.0}m)", self.area_radius_m),
+                                    egui::FontId::monospace(10.0),
+                                    theme::ACCENT_LIME,
+                                );
+
+                                // Drone marker at map center
+                                p.circle_filled(c, 5.0, theme::ACCENT_LIME);
+                                ui.add_space(6.0);
+                                ui.monospace(format!("Center: {:.5}, {:.5} | Zoom: Z{} | Drag=Pan, Scroll=Zoom", self.map_center_lat, self.map_center_lon, self.map_zoom));
                             });
+
                             bento_card().show(&mut cols[1], |ui| {
+                                ui.heading("Offline Map Area Downloader");
+                                ui.colored_label(theme::TEXT_MUTED, "Select how much area to cache for offline field flight (or stay Online).");
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Radius:");
+                                    for (lbl, r_m) in [("250m", 250.0), ("500m", 500.0), ("1km", 1000.0), ("2km", 2000.0), ("5km", 5000.0)] {
+                                        if ui.selectable_label((self.area_radius_m - r_m).abs() < 1.0, lbl).clicked() {
+                                            self.area_radius_m = r_m;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Detail:");
+                                    for (lbl, mz) in [("Z15-17", 17u8), ("Z15-18", 18u8), ("Z15-19", 19u8)] {
+                                        if ui.selectable_label(self.area_max_zoom == mz, lbl).clicked() {
+                                            self.area_max_zoom = mz;
+                                        }
+                                    }
+                                });
+                                let est_tiles = enumerate_area_tiles(
+                                    self.map_center_lat,
+                                    self.map_center_lon,
+                                    self.area_radius_m,
+                                    15,
+                                    self.area_max_zoom,
+                                    self.map_style,
+                                ).len();
+                                let est_mb = (est_tiles as f32 * 22.0) / 1024.0;
+                                ui.monospace(format!("Estimate: {} tiles (~{:.1} MB) • Style: {}", est_tiles, est_mb, self.map_style.label()));
+
+                                ui.horizontal(|ui| {
+                                    if ui.button("Download Offline Area").clicked() {
+                                        self.map_tiles.start_area_download(
+                                            self.map_center_lat,
+                                            self.map_center_lon,
+                                            self.area_radius_m,
+                                            15,
+                                            self.area_max_zoom,
+                                            self.map_style,
+                                        );
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.map_tiles.cancel_area_download();
+                                    }
+                                });
+                                if let Some(ref job) = self.map_tiles.bulk_job {
+                                    let tot = job.total.load(Ordering::Relaxed).max(1);
+                                    let done = job.completed.load(Ordering::Relaxed);
+                                    let dl = job.downloaded.load(Ordering::Relaxed);
+                                    let fin = job.finished.load(Ordering::Relaxed);
+                                    ui.add(egui::ProgressBar::new((done as f32 / tot as f32).clamp(0.0, 1.0)).text(format!("{done}/{tot} tiles ({dl} fetched){}", if fin { " [DONE]" } else { "" })));
+                                }
+
+                                ui.separator();
                                 ui.heading("ISDC 2027 Legal Mission Assistant");
                                 for z in 1..=3u8 {
                                     let count = self.mission.zone_samples[(z - 1) as usize];
@@ -674,7 +816,7 @@ impl eframe::App for GcsApp {
                                         }
                                     });
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(6.0);
                                 if ui.button("Export 15-Min Mars Report (JSON)").clicked() {
                                     let rows = build_mars_report(&self.recorded_bookmarks);
                                     let out_path = PathBuf::from(&self.output_dir).join("mars_presentation_report.json");
@@ -722,9 +864,9 @@ impl eframe::App for GcsApp {
                     });
             }
             ActiveTab::FlightHud => {
-                // 1:1 DroneDex Full-Bleed Rounded FPV HUD with Translucent Bottom Dock
+                // Edge-to-Edge Full-Bleed FPV HUD (0px corner rounding) + GTA-6 Corner Real Map + Translucent Bottom Dock
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(theme::BG_DOCK).inner_margin(egui::Margin::same(8.0)))
+                    .frame(egui::Frame::none().fill(theme::BG_DOCK).inner_margin(egui::Margin::ZERO))
                     .show(ctx, |ui| {
                         let vid_rect = ui.available_rect_before_wrap();
                         ui.allocate_rect(vid_rect, egui::Sense::hover());
@@ -809,12 +951,9 @@ impl eframe::App for GcsApp {
                                 cam2_frame: snap.cam2_frame.clone(),
                             },
                         ));
-                        // 1:1 Rounded bezel mask on video corners
-                        p.rect_stroke(vid_rect, 22.0, egui::Stroke::new(3.0_f32, theme::BG_DOCK));
-
-                        // 1. LEFT VERTICAL ALTITUDE / AGL RULER (0..25 FT, exact 1:1 DroneDex alignment)
-                        let ruler_top = vid_rect.top() + 52.0;
-                        let ruler_bot = (vid_rect.bottom() - 88.0).max(ruler_top + 120.0);
+                        // 1. LEFT VERTICAL ALTITUDE / AGL RULER (0..25 FT, stops cleanly above GTA-6 minimap)
+                        let ruler_top = vid_rect.top() + 44.0;
+                        let ruler_bot = (vid_rect.bottom() - 226.0).max(ruler_top + 100.0);
                         let num_x = vid_rect.left() + 44.0;
                         let tick_x = vid_rect.left() + 68.0;
                         let agl_clamped = snap.telemetry.agl_ft.clamp(0.0, 25.0);
@@ -927,43 +1066,87 @@ impl eframe::App for GcsApp {
                         p.line_segment([ring_c + egui::vec2(12.0, -8.0), ring_c + egui::vec2(-12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
                         p.circle_filled(ring_c, 4.5, egui::Color32::WHITE);
 
-                        // 4. BOTTOM-CENTER FLOATING DIAMOND MINI-MAP / COMPASS (N / E / S / W)
-                        let dc = egui::pos2(vid_rect.center().x, vid_rect.bottom() - 144.0);
-                        let r_d = 56.0_f32;
-                        let diamond = vec![
-                            dc + egui::vec2(0.0, -r_d),
-                            dc + egui::vec2(r_d, 0.0),
-                            dc + egui::vec2(0.0, r_d),
-                            dc + egui::vec2(-r_d, 0.0),
-                        ];
-                        p.add(egui::Shape::convex_polygon(
-                            diamond,
-                            egui::Color32::from_rgba_unmultiplied(232, 240, 250, 235),
-                            egui::Stroke::new(2.5_f32, egui::Color32::WHITE),
-                        ));
-                        p.circle_stroke(dc, 28.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 90)));
-                        p.line_segment([dc + egui::vec2(-24.0, 0.0), dc + egui::vec2(24.0, 0.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 80)));
-                        p.line_segment([dc + egui::vec2(0.0, -24.0), dc + egui::vec2(0.0, 24.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 115, 150, 80)));
+                        // 4. BOTTOM-LEFT GTA-6 REAL MAP CORNER MINIMAP
+                        let map_rect = egui::Rect::from_min_size(
+                            egui::pos2(vid_rect.left() + 18.0, vid_rect.bottom() - 208.0),
+                            egui::vec2(232.0, 138.0),
+                        );
+                        let map_resp = ui.interact(map_rect, ui.id().with("gta6_minimap"), egui::Sense::click()).on_hover_text("Click: Cycle Dark/Satellite/Street • Scroll: Zoom");
+                        if map_resp.clicked() {
+                            self.map_style = self.map_style.next();
+                        }
+                        if map_resp.hovered() {
+                            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                            if scroll_y > 1.0 && self.map_zoom < 19 {
+                                self.map_zoom += 1;
+                            } else if scroll_y < -1.0 && self.map_zoom > 13 {
+                                self.map_zoom -= 1;
+                            }
+                        }
 
-                        // Top-down Quadcopter Icon rotated by yaw
+                        draw_slippy_map(
+                            ctx,
+                            p,
+                            map_rect,
+                            &mut self.map_tiles,
+                            snap.telemetry.gps_lat,
+                            snap.telemetry.gps_lon,
+                            self.map_zoom,
+                            self.map_style,
+                            self.offline_only,
+                        );
+                        p.rect_stroke(map_rect, 3.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70)));
+
+                        // 50m Survey Ring & Yaw-Rotated Drone Chevron + Heading Cone
+                        let mc = map_rect.center();
+                        let mpp = meters_per_pixel(snap.telemetry.gps_lat, self.map_zoom).max(0.05) as f32;
+                        let r_50m = (50.0 / mpp).clamp(12.0, 58.0);
+                        p.circle_stroke(mc, r_50m, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 120)));
+
                         let yaw = snap.telemetry.yaw_rad;
                         let rot = |v: egui::Vec2| -> egui::Pos2 {
-                            dc + egui::vec2(v.x * yaw.cos() - v.y * yaw.sin(), v.x * yaw.sin() + v.y * yaw.cos())
+                            mc + egui::vec2(v.x * yaw.cos() - v.y * yaw.sin(), v.x * yaw.sin() + v.y * yaw.cos())
                         };
-                        for (ax, ay) in [(-14.0, -14.0), (14.0, -14.0), (14.0, 14.0), (-14.0, 14.0)] {
-                            let motor = rot(egui::vec2(ax, ay));
-                            p.line_segment([dc, motor], egui::Stroke::new(2.5_f32, theme::BG_DOCK));
-                            p.circle_stroke(motor, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(80, 95, 115)));
-                        }
-                        p.rect_filled(egui::Rect::from_center_size(dc, egui::vec2(8.0, 16.0)), 3.0, theme::BG_DOCK);
-                        for (lbl, off) in [
-                            ("N", egui::vec2(0.0, -r_d - 14.0)),
-                            ("E", egui::vec2(r_d + 14.0, 0.0)),
-                            ("S", egui::vec2(0.0, r_d + 14.0)),
-                            ("W", egui::vec2(-r_d - 14.0, 0.0)),
-                        ] {
-                            p.text(dc + off, egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(15.0), egui::Color32::WHITE);
-                        }
+                        p.add(egui::Shape::convex_polygon(
+                            vec![mc, rot(egui::vec2(-16.0, -34.0)), rot(egui::vec2(16.0, -34.0))],
+                            egui::Color32::from_rgba_unmultiplied(217, 249, 77, 45),
+                            egui::Stroke::NONE,
+                        ));
+                        p.add(egui::Shape::convex_polygon(
+                            vec![rot(egui::vec2(0.0, -9.0)), rot(egui::vec2(7.0, 7.0)), rot(egui::vec2(0.0, 3.0)), rot(egui::vec2(-7.0, 7.0))],
+                            theme::ACCENT_LIME,
+                            egui::Stroke::new(1.2_f32, theme::BG_DOCK),
+                        ));
+
+                        // Top-left Mode/Style badge & North badge
+                        p.text(
+                            map_rect.min + egui::vec2(6.0, 5.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("{} • {}", self.map_style.label().to_uppercase(), if self.offline_only { "OFFLINE" } else { "ONLINE" }),
+                            egui::FontId::monospace(9.0),
+                            theme::ACCENT_LIME,
+                        );
+                        let n_pill = egui::Rect::from_center_size(egui::pos2(map_rect.center().x, map_rect.top()), egui::vec2(16.0, 14.0));
+                        p.rect_filled(n_pill, 2.0, theme::BG_DOCK);
+                        p.text(n_pill.center(), egui::Align2::CENTER_CENTER, "N", egui::FontId::monospace(9.5), egui::Color32::WHITE);
+
+                        // GTA-6 Bottom Dual Micro-Bars (Battery % + LoRa/AGL)
+                        let bar_y = map_rect.bottom() - 6.0;
+                        let half_w = (map_rect.width() - 10.0) * 0.5;
+                        let b1 = egui::Rect::from_min_size(egui::pos2(map_rect.left() + 4.0, bar_y), egui::vec2(half_w, 4.0));
+                        let b2 = egui::Rect::from_min_size(egui::pos2(b1.right() + 2.0, bar_y), egui::vec2(half_w, 4.0));
+                        p.rect_filled(b1, 1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160));
+                        p.rect_filled(
+                            egui::Rect::from_min_size(b1.min, egui::vec2(b1.width() * (bat_pct as f32 / 100.0), 4.0)),
+                            1.0,
+                            if bat_pct <= 20 { theme::SEMANTIC_CRIT } else { theme::ACCENT_LIME },
+                        );
+                        p.rect_filled(b2, 1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160));
+                        p.rect_filled(
+                            egui::Rect::from_min_size(b2.min, egui::vec2(b2.width() * (snap.telemetry.agl_ft / 25.0).clamp(0.05, 1.0), 4.0)),
+                            1.0,
+                            if snap.lora.link_healthy { theme::SEMANTIC_MESH } else { theme::SEMANTIC_CRIT },
+                        );
 
                         // 5. BOTTOM-RIGHT TRANSPARENT CIRCULAR SPEEDOMETER ARC GAUGE (no dark backing circle)
                         let sc = egui::pos2(vid_rect.right() - 102.0, vid_rect.bottom() - 144.0);

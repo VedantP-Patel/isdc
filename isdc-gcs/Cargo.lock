@@ -1223,6 +1223,7 @@ dependencies = [
  "gcs-protocol",
  "gcs-scheduler",
  "gcs-vision",
+ "image",
  "serde_json",
  "tracing",
  "triple_buffer",
