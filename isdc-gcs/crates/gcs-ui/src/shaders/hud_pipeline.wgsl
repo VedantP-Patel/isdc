@@ -197,41 +197,80 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             col = sample_cam1(uv, aspect, u.rcas_sharpness);
         }
 
-        // Tactical SDF Artificial Horizon + Center Boresight + Drop Reticle
+        // Modern Fighter-Jet / Game-Grade Vector HUD (Ace Combat 7 / F-35 / Star Citizen style)
         let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-        if (abs(p.x) < 0.34 && abs(p.y) < 0.34) {
+        if (abs(p.x) < 0.30 && abs(p.y) < 0.30) {
             let c_r = cos(u.roll_rad);
             let s_r = sin(u.roll_rad);
-            let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.35);
+            let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.32);
 
+            // Horizon line + classic downward staple ticks
             let d_h = min(
-                sd_segment(rp, vec2<f32>(-0.22, 0.0), vec2<f32>(-0.06, 0.0)),
-                sd_segment(rp, vec2<f32>(0.06, 0.0), vec2<f32>(0.22, 0.0))
+                min(
+                    sd_segment(rp, vec2<f32>(-0.18, 0.0), vec2<f32>(-0.065, 0.0)),
+                    sd_segment(rp, vec2<f32>(0.065, 0.0), vec2<f32>(0.18, 0.0))
+                ),
+                min(
+                    sd_segment(rp, vec2<f32>(-0.18, 0.0), vec2<f32>(-0.18, 0.012)),
+                    sd_segment(rp, vec2<f32>(0.18, 0.0), vec2<f32>(0.18, 0.012))
+                )
             );
+            // Upper & lower pitch rungs with subtle inward ticks
             let d_p1 = min(
-                sd_segment(rp, vec2<f32>(-0.10, 0.08), vec2<f32>(-0.04, 0.08)),
-                sd_segment(rp, vec2<f32>(0.04, 0.08), vec2<f32>(0.10, 0.08))
+                min(
+                    sd_segment(rp, vec2<f32>(-0.095, 0.065), vec2<f32>(-0.045, 0.065)),
+                    sd_segment(rp, vec2<f32>(0.045, 0.065), vec2<f32>(0.095, 0.065))
+                ),
+                min(
+                    sd_segment(rp, vec2<f32>(-0.095, 0.065), vec2<f32>(-0.095, 0.056)),
+                    sd_segment(rp, vec2<f32>(0.095, 0.065), vec2<f32>(0.095, 0.056))
+                )
             );
             let d_p2 = min(
-                sd_segment(rp, vec2<f32>(-0.10, -0.08), vec2<f32>(-0.04, -0.08)),
-                sd_segment(rp, vec2<f32>(0.04, -0.08), vec2<f32>(0.10, -0.08))
+                min(
+                    sd_segment(rp, vec2<f32>(-0.095, -0.065), vec2<f32>(-0.045, -0.065)),
+                    sd_segment(rp, vec2<f32>(0.045, -0.065), vec2<f32>(0.095, -0.065))
+                ),
+                min(
+                    sd_segment(rp, vec2<f32>(-0.095, -0.065), vec2<f32>(-0.095, -0.056)),
+                    sd_segment(rp, vec2<f32>(0.095, -0.065), vec2<f32>(0.095, -0.056))
+                )
             );
-            let hud_a = 1.0 - smoothstep(0.0012, 0.0028, min(d_h, min(d_p1, d_p2)));
-            col = mix(col, vec3<f32>(0.06, 0.82, 0.55), hud_a * 0.88);
+            let d_ladder = min(d_h, min(d_p1, d_p2));
+            let ladder_shadow = 1.0 - smoothstep(0.0012, 0.0028, d_ladder);
+            let ladder_line = 1.0 - smoothstep(0.0005, 0.0015, d_ladder);
+            col = mix(col, vec3<f32>(0.02, 0.03, 0.04), ladder_shadow * 0.40);
+            col = mix(col, vec3<f32>(0.92, 0.96, 1.0), ladder_line * 0.62);
 
-            let d_bore = min(
-                sd_segment(p, vec2<f32>(-0.025, 0.015), vec2<f32>(0.0, 0.0)),
-                sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.025, 0.015))
+            // Precision Micro-Boresight Crosshair (open center + 1px hairline ticks + micro dot)
+            let d_cross = min(
+                min(
+                    sd_segment(p, vec2<f32>(-0.018, 0.0), vec2<f32>(-0.007, 0.0)),
+                    sd_segment(p, vec2<f32>(0.007, 0.0), vec2<f32>(0.018, 0.0))
+                ),
+                min(
+                    sd_segment(p, vec2<f32>(0.0, -0.016), vec2<f32>(0.0, -0.006)),
+                    sd_segment(p, vec2<f32>(0.0, 0.006), vec2<f32>(0.0, 0.016))
+                )
             );
-            col = mix(col, vec3<f32>(0.95, 0.97, 1.0), (1.0 - smoothstep(0.0012, 0.0028, d_bore)) * 0.92);
+            let d_dot = length(p) - 0.0018;
+            let bore_a = 1.0 - smoothstep(0.0005, 0.0014, min(d_cross, d_dot));
+            col = mix(col, vec3<f32>(0.96, 0.98, 1.0), bore_a * 0.88);
 
-            let dc = vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
-            let d_ring = abs(length(p - dc) - 0.042);
-            let d_rtick = min(
-                sd_segment(p - dc, vec2<f32>(-0.056, 0.0), vec2<f32>(-0.032, 0.0)),
-                sd_segment(p - dc, vec2<f32>(0.032, 0.0), vec2<f32>(0.056, 0.0))
+            // Sleek #D9F94D Segmented Flight-Path / Drop Reticle (replaces bulky orange circle)
+            let dc = p - vec2<f32>(u.reticle_dx_norm * aspect, u.reticle_dy_norm);
+            let r_dist = length(dc);
+            let d_ring = abs(r_dist - 0.026);
+            // Cut clean cardinal gaps so it forms 4 sleek curved corner arcs
+            let arc_mask = step(0.008, min(abs(dc.x), abs(dc.y)));
+            let d_ret_ticks = min(
+                sd_segment(dc, vec2<f32>(-0.035, 0.0), vec2<f32>(-0.022, 0.0)),
+                sd_segment(dc, vec2<f32>(0.022, 0.0), vec2<f32>(0.035, 0.0))
             );
-            col = mix(col, vec3<f32>(0.96, 0.62, 0.04), (1.0 - smoothstep(0.0012, 0.0028, min(d_ring, d_rtick))) * 0.92);
+            let ret_ring_a = (1.0 - smoothstep(0.0006, 0.0016, d_ring)) * arc_mask;
+            let ret_tick_a = 1.0 - smoothstep(0.0006, 0.0015, d_ret_ticks);
+            let ret_a = max(ret_ring_a, ret_tick_a);
+            col = mix(col, vec3<f32>(0.85, 0.98, 0.30), ret_a * 0.90);
         }
     }
 
