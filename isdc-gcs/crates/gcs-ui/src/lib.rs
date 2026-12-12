@@ -4,6 +4,8 @@ pub mod anim;
 pub mod calibration_3d;
 pub mod map_tiles;
 pub mod theme;
+pub mod upscaler_probe;
+pub mod voice_alerts;
 
 use anim::{compute_drop_reticle_offset_m, SpringF32};
 use bytemuck::{Pod, Zeroable};
@@ -27,8 +29,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use triple_buffer::Output;
+use upscaler_probe::{NativeUpscalerProbe, UpscalerBackendChoice};
+use voice_alerts::VoiceCalloutEngine;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CameraLayoutMode {
@@ -379,6 +383,12 @@ pub struct GcsApp {
     map_scale_spring: SpringF32,
     map_rot_spring: SpringF32,
     is_fullscreen: bool,
+    upscaler_probe: NativeUpscalerProbe,
+    upscaler_choice: UpscalerBackendChoice,
+    frame_gen_enabled: bool,
+    reflex_enabled: bool,
+    voice: VoiceCalloutEngine,
+    edge_mode_b: bool,
 }
 
 impl GcsApp {
@@ -443,6 +453,12 @@ impl GcsApp {
             map_scale_spring: SpringF32::new(1.0),
             map_rot_spring: SpringF32::new(0.0),
             is_fullscreen: false,
+            upscaler_probe: NativeUpscalerProbe::detect(),
+            upscaler_choice: UpscalerBackendChoice::AutoBest,
+            frame_gen_enabled: false,
+            reflex_enabled: true,
+            voice: VoiceCalloutEngine::spawn(),
+            edge_mode_b: false,
         }
     }
 }
@@ -715,6 +731,18 @@ impl eframe::App for GcsApp {
             }
         }
 
+        if snap.telemetry.agl_ft >= 25.0 {
+            self.voice.speak_debounced("agl_crit", "Altitude ceiling reached", Duration::from_secs(10));
+        } else if snap.telemetry.agl_ft >= 22.0 {
+            self.voice.speak_debounced("agl_warn", "Altitude warning 22 feet", Duration::from_secs(15));
+        }
+        if snap.lora.state == KillSwitchState::Triggered {
+            self.voice.speak_debounced("lora_kill", "Hardware kill switch triggered", Duration::from_secs(10));
+        }
+        if snap.nodes.len() >= 2 {
+            self.voice.speak_debounced("mesh_n2", "Co-pilot node joined mesh", Duration::from_secs(60));
+        }
+
         if self.active_tab != ActiveTab::FlightHud {
             egui::TopBottomPanel::bottom("dronedex_bottom_dock")
                 .exact_height(56.0)
@@ -732,25 +760,78 @@ impl eframe::App for GcsApp {
                     .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(14.0))
                     .show(ctx, |ui| {
                         ui.set_opacity(tab_t.clamp(0.15, 1.0));
-                        bento_card().show(ui, |ui| {
-                            ui.heading("Vision, Super-Resolution & Output Settings");
-                            ui.add_space(8.0);
-                            ui.colored_label(theme::SEMANTIC_SAFE, "Noise-Gated EASU + Halo-Free RCAS: ACTIVE (Built-in, All GPUs)");
-                            ui.colored_label(theme::SEMANTIC_MESH, "True-Color sRGB/Unorm Pass-Through: ACTIVE");
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Upscaler Mode:");
-                                ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::Linear, "Linear (Off)");
-                                ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::RcasOnly, "RCAS Sharpen");
-                                ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::FsrEasuRcas, "EASU + RCAS");
+                        ui.columns(2, |cols| {
+                            bento_card().show(&mut cols[0], |ui| {
+                                ui.heading("Vision, DLSS / FSR 3.1, Frame Gen & Edge RPi");
+                                ui.add_space(6.0);
+                                ui.colored_label(theme::SEMANTIC_SAFE, "WGSL EASU + Halo-Free RCAS: ACTIVE (Built-in, All GPUs)");
+                                let dlss_lbl = if self.upscaler_probe.dlss_sr_dll { "NVIDIA DLSS SDK: DETECTED & READY" } else { "NVIDIA DLSS / Reflex: Place sl.interposer.dll + nvngx_dlss.dll in ./bin/" };
+                                ui.colored_label(if self.upscaler_probe.dlss_sr_dll { theme::SEMANTIC_SAFE } else { theme::TEXT_MUTED }, dlss_lbl);
+                                let fsr_lbl = if self.upscaler_probe.fsr3_dll { "AMD FSR 3.1 SDK: DETECTED & READY" } else { "AMD FidelityFX FSR 3.1: Place amd_fidelityfx_dx12.dll in ./bin/" };
+                                ui.colored_label(if self.upscaler_probe.fsr3_dll { theme::SEMANTIC_SAFE } else { theme::TEXT_MUTED }, fsr_lbl);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Backend:");
+                                    for ch in [
+                                        UpscalerBackendChoice::AutoBest,
+                                        UpscalerBackendChoice::WgslEasuRcas,
+                                        UpscalerBackendChoice::NvidiaDlss,
+                                        UpscalerBackendChoice::AmdFsr3,
+                                    ] {
+                                        ui.selectable_value(&mut self.upscaler_choice, ch, ch.label());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Shader Mode:");
+                                    ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::Linear, "Linear (Off)");
+                                    ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::RcasOnly, "RCAS Sharpen");
+                                    ui.selectable_value(&mut self.upscaler_mode, ShaderUpscalerMode::FsrEasuRcas, "EASU + RCAS");
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.frame_gen_enabled, "Frame Generation (DLSS-G / FSR 3)");
+                                    ui.checkbox(&mut self.reflex_enabled, "Reflex Low Latency");
+                                });
+                                ui.add(egui::Slider::new(&mut self.vision_cfg.rcas_sharpness, 0.0..=1.0).text("RCAS Sharpness"));
+                                ui.add(egui::Slider::new(&mut self.vision_cfg.loupe_zoom, 2.0..=6.0).text("Target Loupe Zoom (x)"));
+                                ui.separator();
+                                ui.heading("Edge Raspberry Pi 4B / 5 (UDP:5600)");
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut self.edge_mode_b, false, "Mode A: Full Video");
+                                    ui.selectable_value(&mut self.edge_mode_b, true, "Mode B: Onboard INT8 AI (<5 KB/s)");
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Recording Output:");
+                                    ui.text_edit_singleline(&mut self.output_dir);
+                                });
+                                ui.monospace(format!("MAVLink v2 UDP: 0.0.0.0:{} ({} rx)", self.mavlink_port, snap.mavlink_packets));
                             });
-                            ui.add(egui::Slider::new(&mut self.vision_cfg.rcas_sharpness, 0.0..=1.0).text("RCAS Sharpness"));
-                            ui.add(egui::Slider::new(&mut self.vision_cfg.loupe_zoom, 2.0..=6.0).text("Target Loupe Zoom (x)"));
-                            ui.horizontal(|ui| {
-                                ui.label("Recording Output Folder:");
-                                ui.text_edit_singleline(&mut self.output_dir);
+                            bento_card().show(&mut cols[1], |ui| {
+                                ui.heading(format!("Elastic Mesh (N={}) & Co-Pilot Split", snap.nodes.len()));
+                                ui.colored_label(theme::TEXT_MUTED, "Deterministic 500ms GPU workload auction across all connected laptops.");
+                                ui.add_space(6.0);
+                                for n in &snap.nodes {
+                                    ui.monospace(format!(
+                                        "• {} | {:?} | {:?} | {}Hz | Bat:{}%",
+                                        n.hostname, n.gpu_tier, n.power_profile, n.panel_hz, n.battery_pct
+                                    ));
+                                }
+                                ui.add_space(8.0);
+                                ui.strong(format!("Live Workload Auction (Role: {:?}):", snap.assignments.local_role));
+                                for (task, owner) in &snap.assignments.task_owners {
+                                    ui.monospace(format!("  {:?} -> Node {}", task, owner));
+                                }
+                                ui.separator();
+                                ui.heading("Voice Callouts (Windows SAPI)");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.voice.enabled, "Enable Voice Alerts");
+                                    if ui.button("Test Voice Callout").clicked() {
+                                        let was = self.voice.enabled;
+                                        self.voice.enabled = true;
+                                        self.voice.speak_debounced("test_voice", "ISDC ground control voice callouts active", Duration::from_secs(1));
+                                        self.voice.enabled = was;
+                                    }
+                                });
                             });
-                            ui.monospace(format!("MAVLink v2 UDP Listener: 0.0.0.0:{} ({} packets rx)", self.mavlink_port, snap.mavlink_packets));
                         });
                     });
             }

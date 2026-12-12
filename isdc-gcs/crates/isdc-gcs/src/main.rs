@@ -12,6 +12,7 @@ use gcs_scheduler::{compute_assignments, query_display_refresh_hz, query_system_
 use gcs_ui::{GcsApp, HudSnapshot};
 use gcs_vision::camera::spawn_laptop_webcam;
 use gcs_vision::detector::LiveDetector;
+use gcs_vision::edge_rx::EdgeRpiLink;
 use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge, LiveFrame};
 use gcs_vision::simulated_detections;
 use mimalloc::MiMalloc;
@@ -116,6 +117,7 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
+    let edge_rpi = EdgeRpiLink::spawn(5600);
 
     // Shared slots for decoupled async AI inference (never blocks 60fps video!)
     let ai_input_frame: Arc<Mutex<Option<(u8, Arc<LiveFrame>)>>> = Arc::new(Mutex::new(None));
@@ -273,6 +275,7 @@ fn main() -> eframe::Result<()> {
                 let phone_frame = phone_state
                     .as_ref()
                     .and_then(|ps| ps.latest_frame.lock().ok().and_then(|g| g.clone()))
+                    .or_else(|| edge_rpi.latest_frame.lock().ok().and_then(|g| g.clone()))
                     .map(Arc::new);
                 let laptop_frame = laptop_cam
                     .as_ref()

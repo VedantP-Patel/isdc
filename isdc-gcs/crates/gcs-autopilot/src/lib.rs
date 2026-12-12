@@ -10,7 +10,7 @@ use mavlink::ardupilotmega::MavMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use thiserror::Error;
 
 /// Non-blocking MAVLink v2 UDP telemetry listener (strictly read-only in Competition Mode).
@@ -18,6 +18,9 @@ pub struct MavlinkUdpReader {
     socket: Option<UdpSocket>,
     pub packets_rx: u64,
     pub rc_channels: [u16; 8],
+    pub last_peer: Option<SocketAddr>,
+    pub params: HashMap<String, f32>,
+    pub last_statustext: Option<String>,
 }
 
 impl MavlinkUdpReader {
@@ -32,16 +35,20 @@ impl MavlinkUdpReader {
             socket,
             packets_rx: 0,
             rc_channels: [1500; 8],
+            last_peer: None,
+            params: HashMap::new(),
+            last_statustext: None,
         }
     }
 
     pub fn poll_into(&mut self, telem: &mut NormalizedTelemetry) {
         let Some(ref sock) = self.socket else { return };
         let mut buf = [0u8; 512];
-        while let Ok((len, _)) = sock.recv_from(&mut buf) {
+        while let Ok((len, peer)) = sock.recv_from(&mut buf) {
             let mut cur = mavlink::peek_reader::PeekReader::new(Cursor::new(&buf[..len]));
             if let Ok((_hdr, msg)) = mavlink::read_v2_msg::<MavMessage, _>(&mut cur) {
                 self.packets_rx += 1;
+                self.last_peer = Some(peer);
                 match msg {
                     MavMessage::HEARTBEAT(hb) => {
                         telem.autopilot = detect_autopilot_from_mav_type(hb.autopilot as u8);
@@ -77,10 +84,127 @@ impl MavlinkUdpReader {
                         telem.rc_aux_bookmark_zone = zone;
                         telem.rc_aux_reticle_toggle = ret;
                     }
+                    MavMessage::PARAM_VALUE(pv) => {
+                        let name: String = pv
+                            .param_id
+                            .iter()
+                            .take_while(|&&c| c != 0)
+                            .map(|&c| c as char)
+                            .collect();
+                        if !name.is_empty() {
+                            self.params.insert(name, pv.param_value);
+                        }
+                    }
+                    MavMessage::STATUSTEXT(st) => {
+                        let txt: String = st
+                            .text
+                            .iter()
+                            .take_while(|&&c| c != 0)
+                            .map(|&c| c as char)
+                            .collect();
+                        if !txt.is_empty() {
+                            self.last_statustext = Some(txt);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    fn send_bench_msg(&self, mode: OperatingMode, msg: &MavMessage) -> Result<(), AutopilotError> {
+        if mode == OperatingMode::CompetitionReadOnly {
+            return Err(AutopilotError::CompetitionWriteBlocked);
+        }
+        let (Some(ref sock), Some(peer)) = (&self.socket, self.last_peer) else {
+            return Ok(());
+        };
+        let mut out = Vec::with_capacity(64);
+        let hdr = mavlink::MavHeader {
+            system_id: 255,
+            component_id: 190,
+            sequence: 0,
+        };
+        if mavlink::write_v2_msg(&mut out, hdr, msg).is_ok() {
+            let _ = sock.send_to(&out, peer);
+        }
+        Ok(())
+    }
+
+    /// Requests full FC parameter list (Bench Mode only; blocked in Competition Mode).
+    pub fn send_param_request_list(&self, mode: OperatingMode) -> Result<(), AutopilotError> {
+        let msg = MavMessage::PARAM_REQUEST_LIST(mavlink::ardupilotmega::PARAM_REQUEST_LIST_DATA {
+            target_system: 1,
+            target_component: 1,
+        });
+        self.send_bench_msg(mode, &msg)
+    }
+
+    /// Writes a single FC parameter (`PARAM_SET`) in Bench Mode.
+    pub fn send_param_set(&self, mode: OperatingMode, name: &str, value: f32) -> Result<(), AutopilotError> {
+        let mut param_id = [0u8; 16];
+        for (i, b) in name.as_bytes().iter().take(16).enumerate() {
+            param_id[i] = *b;
+        }
+        let msg = MavMessage::PARAM_SET(mavlink::ardupilotmega::PARAM_SET_DATA {
+            param_value: value,
+            target_system: 1,
+            target_component: 1,
+            param_id,
+            param_type: mavlink::ardupilotmega::MavParamType::MAV_PARAM_TYPE_REAL32,
+        });
+        self.send_bench_msg(mode, &msg)
+    }
+
+    /// Triggers `MAV_CMD_PREFLIGHT_CALIBRATION` (gyro / accel / mag / radio) in Bench Mode.
+    pub fn send_preflight_cal(
+        &self,
+        mode: OperatingMode,
+        gyro: bool,
+        mag: bool,
+        accel: bool,
+        radio: bool,
+    ) -> Result<(), AutopilotError> {
+        let msg = MavMessage::COMMAND_LONG(mavlink::ardupilotmega::COMMAND_LONG_DATA {
+            param1: if gyro { 1.0 } else { 0.0 },
+            param2: if mag { 1.0 } else { 0.0 },
+            param3: 0.0,
+            param4: if radio { 1.0 } else { 0.0 },
+            param5: if accel { 1.0 } else { 0.0 },
+            param6: 0.0,
+            param7: 0.0,
+            command: mavlink::ardupilotmega::MavCmd::MAV_CMD_PREFLIGHT_CALIBRATION,
+            target_system: 1,
+            target_component: 1,
+            confirmation: 0,
+        });
+        self.send_bench_msg(mode, &msg)
+    }
+
+    /// Triggers `MAV_CMD_DO_MOTOR_TEST` in Bench Mode (requires LoRa ARMED_OK).
+    pub fn send_motor_test(
+        &self,
+        mode: OperatingMode,
+        lora: &LoraInterlockFrame,
+        motor_idx_1based: u8,
+        throttle_pct: f32,
+        duration_s: f32,
+    ) -> Result<(), AutopilotError> {
+        guard_fc_write(mode, lora, true)?;
+        let msg = MavMessage::COMMAND_LONG(mavlink::ardupilotmega::COMMAND_LONG_DATA {
+            param1: motor_idx_1based as f32,
+            param2: 0.0, // MOTOR_TEST_THROTTLE_PERCENT
+            param3: throttle_pct.clamp(0.0, 25.0),
+            param4: duration_s.clamp(0.5, 5.0),
+            param5: 1.0,
+            param6: 0.0,
+            param7: 0.0,
+            command: mavlink::ardupilotmega::MavCmd::MAV_CMD_DO_MOTOR_TEST,
+            target_system: 1,
+            target_component: 1,
+            confirmation: 0,
+        });
+        self.send_bench_msg(mode, &msg)
     }
 }
 
@@ -309,5 +433,23 @@ mod tests {
         let (off, scale) = solve_6axis_accel_offsets(&samples);
         assert!((off[0] - 0.2).abs() < 1e-4);
         assert!((scale[0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mavlink_bench_commands_blocked_in_competition_mode() {
+        let reader = MavlinkUdpReader::bind(0);
+        assert!(matches!(
+            reader.send_param_request_list(OperatingMode::CompetitionReadOnly),
+            Err(AutopilotError::CompetitionWriteBlocked)
+        ));
+        assert!(matches!(
+            reader.send_param_set(OperatingMode::CompetitionReadOnly, "ATC_RAT_RLL_P", 0.14),
+            Err(AutopilotError::CompetitionWriteBlocked)
+        ));
+        assert!(matches!(
+            reader.send_preflight_cal(OperatingMode::CompetitionReadOnly, true, false, false, false),
+            Err(AutopilotError::CompetitionWriteBlocked)
+        ));
+        assert!(reader.send_param_set(OperatingMode::BenchAndPitStop, "ATC_RAT_RLL_P", 0.14).is_ok());
     }
 }

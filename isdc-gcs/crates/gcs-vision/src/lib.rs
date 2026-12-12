@@ -6,6 +6,7 @@
 
 pub mod camera;
 pub mod detector;
+pub mod edge_rx;
 pub mod phone_bridge;
 pub mod postprocess;
 pub mod recorder;
