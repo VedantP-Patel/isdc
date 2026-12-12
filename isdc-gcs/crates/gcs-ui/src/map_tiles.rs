@@ -1,7 +1,7 @@
 //! Real Web Mercator Slippy Map Tile Engine + Offline Area Downloader
 
 use eframe::egui;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,7 +88,8 @@ pub fn enumerate_area_tiles(
     let cos_lat = center_lat.to_radians().cos().abs().max(0.15);
     let lon_delta = radius_m / (111_320.0 * cos_lat);
 
-    for z in min_zoom..=max_zoom {
+    let z_start = min_zoom.min(12);
+    for z in z_start..=max_zoom {
         let n_max = (1u32 << z).saturating_sub(1);
         let (x0, y0) = lat_lon_to_tile_frac(center_lat + lat_delta, center_lon - lon_delta, z);
         let (x1, y1) = lat_lon_to_tile_frac(center_lat - lat_delta, center_lon + lon_delta, z);
@@ -134,7 +135,7 @@ pub struct MapTileManager {
     pending: HashSet<TileKey>,
     failed_cooldown: HashMap<TileKey, std::time::Instant>,
     req_tx: mpsc::Sender<TileKey>,
-    res_rx: mpsc::Receiver<DecodedTile>,
+    res_rx: mpsc::Receiver<(TileKey, Option<DecodedTile>)>,
     pub bulk_job: Option<BulkDownloadJob>,
 }
 
@@ -143,28 +144,26 @@ impl MapTileManager {
         let cache_dir = cache_dir.into();
         let _ = fs::create_dir_all(&cache_dir);
         let (req_tx, req_rx) = mpsc::channel::<TileKey>();
-        let (res_tx, res_rx) = mpsc::channel::<DecodedTile>();
+        let (res_tx, res_rx) = mpsc::channel::<(TileKey, Option<DecodedTile>)>();
+        let shared_rx = Arc::new(std::sync::Mutex::new(req_rx));
 
-        let worker_cache = cache_dir.clone();
-        std::thread::Builder::new()
-            .name("isdc-map-tile-worker".into())
-            .spawn(move || {
-                let mut queue = VecDeque::new();
-                while let Ok(first) = req_rx.recv() {
-                    queue.push_back(first);
-                    while let Ok(more) = req_rx.try_recv() {
-                        if queue.len() < 64 {
-                            queue.push_back(more);
-                        }
-                    }
-                    while let Some(key) = queue.pop_front() {
-                        if let Some(tile) = fetch_or_load_tile(&worker_cache, key, true) {
-                            let _ = res_tx.send(tile);
-                        }
-                    }
-                }
-            })
-            .ok();
+        for worker_id in 0..4 {
+            let rx = Arc::clone(&shared_rx);
+            let tx = res_tx.clone();
+            let worker_cache = cache_dir.clone();
+            std::thread::Builder::new()
+                .name(format!("isdc-map-tile-worker-{worker_id}"))
+                .spawn(move || loop {
+                    let key = {
+                        let Ok(guard) = rx.lock() else { break };
+                        let Ok(k) = guard.recv() else { break };
+                        k
+                    };
+                    let tile = fetch_or_load_tile(&worker_cache, key, true);
+                    let _ = tx.send((key, tile));
+                })
+                .ok();
+        }
 
         Self {
             cache_dir,
@@ -182,18 +181,62 @@ impl MapTileManager {
     }
 
     pub fn poll_ready(&mut self, ctx: &egui::Context) {
-        while let Ok(tile) = self.res_rx.try_recv() {
-            self.pending.remove(&tile.key);
-            let img = egui::ColorImage::from_rgba_unmultiplied([tile.width, tile.height], &tile.rgba);
-            let tex_name = format!("map_{}_{}_{}_{}", tile.key.style.slug(), tile.key.z, tile.key.x, tile.key.y);
-            let handle = ctx.load_texture(tex_name, img, egui::TextureOptions::LINEAR);
-            self.textures.insert(tile.key, handle);
+        let mut any_loaded = false;
+        while let Ok((key, maybe_tile)) = self.res_rx.try_recv() {
+            self.pending.remove(&key);
+            if let Some(tile) = maybe_tile {
+                self.failed_cooldown.remove(&key);
+                let img = egui::ColorImage::from_rgba_unmultiplied([tile.width, tile.height], &tile.rgba);
+                let tex_name = format!("map_{}_{}_{}_{}", tile.key.style.slug(), tile.key.z, tile.key.x, tile.key.y);
+                let handle = ctx.load_texture(tex_name, img, egui::TextureOptions::LINEAR);
+                self.textures.insert(tile.key, handle);
+                any_loaded = true;
+            }
+        }
+        if any_loaded {
+            ctx.request_repaint();
         }
         if let Some(ref job) = self.bulk_job {
             if job.finished.load(Ordering::Relaxed) {
                 // Keep job around for status display until user starts a new one or dismisses
             }
         }
+    }
+
+    /// Fallback: if exact `key` is still downloading, sample matching sub-UV from a cached parent (`Z-1..Z-4`).
+    pub fn find_ancestor_uv(&mut self, ctx: &egui::Context, key: TileKey) -> Option<(egui::TextureId, egui::Rect)> {
+        for dz in 1..=4u8 {
+            if key.z < dz {
+                break;
+            }
+            let pz = key.z - dz;
+            let px = key.x >> dz;
+            let py = key.y >> dz;
+            let pkey = TileKey { style: key.style, z: pz, x: px, y: py };
+            if !self.textures.contains_key(&pkey) {
+                let path = tile_cache_path(&self.cache_dir, pkey);
+                if path.exists() {
+                    if let Some(tile) = decode_file_tile(&path, pkey) {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([tile.width, tile.height], &tile.rgba);
+                        let tex_name = format!("map_{}_{}_{}_{}", pkey.style.slug(), pkey.z, pkey.x, pkey.y);
+                        let handle = ctx.load_texture(tex_name, img, egui::TextureOptions::LINEAR);
+                        self.textures.insert(pkey, handle);
+                    }
+                }
+            }
+            if let Some(tex) = self.textures.get(&pkey) {
+                let scale = 1u32 << dz;
+                let sub_x = (key.x & (scale - 1)) as f32 / scale as f32;
+                let sub_y = (key.y & (scale - 1)) as f32 / scale as f32;
+                let step = 1.0 / scale as f32;
+                let uv = egui::Rect::from_min_max(
+                    egui::pos2(sub_x, sub_y),
+                    egui::pos2(sub_x + step, sub_y + step),
+                );
+                return Some((tex.id(), uv));
+            }
+        }
+        None
     }
 
     pub fn get_or_request(&mut self, ctx: &egui::Context, key: TileKey, offline_only: bool) -> Option<&egui::TextureHandle> {
@@ -409,38 +452,45 @@ pub fn draw_slippy_map_ex(
             let lx1 = lx0 + tile_px;
             let ly1 = ly0 + tile_px;
 
+            let unrotated_rect = egui::Rect::from_min_max(
+                egui::pos2(c.x + lx0, c.y + ly0),
+                egui::pos2(c.x + lx1, c.y + ly1),
+            );
+            if rotation_rad.abs() < 1e-4 && !unrotated_rect.intersects(rect) {
+                continue;
+            }
+
             let key = TileKey { style, z: zoom, x: tx as u32, y: ty as u32 };
-            if let Some(tex) = tiles.get_or_request(ctx, key, offline_only) {
+            let fetched = if let Some(tex) = tiles.get_or_request(ctx, key, offline_only) {
+                Some((tex.id(), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))))
+            } else {
+                tiles.find_ancestor_uv(ctx, key)
+            };
+
+            if let Some((tex_id, uv_rect)) = fetched {
                 if rotation_rad.abs() < 1e-4 {
-                    let tile_rect = egui::Rect::from_min_max(
-                        egui::pos2(c.x + lx0, c.y + ly0),
-                        egui::pos2(c.x + lx1, c.y + ly1),
-                    );
-                    if tile_rect.intersects(rect) {
-                        mp.image(
-                            tex.id(),
-                            tile_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                        any_drawn = true;
-                    }
+                    mp.image(tex_id, unrotated_rect, uv_rect, egui::Color32::WHITE);
+                    any_drawn = true;
                 } else {
                     let rot_pt = |lx: f32, ly: f32| -> egui::Pos2 {
                         egui::pos2(c.x + lx * cos_r - ly * sin_r, c.y + lx * sin_r + ly * cos_r)
                     };
-                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    let mut mesh = egui::Mesh::with_texture(tex_id);
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
-                    // 0.5px overlap + 0.5-texel UV inset eliminates 1px hairline seams between rotated tiles
+                    // 0.5px overlap + subtle UV inset eliminates 1px hairline seams between rotated tiles
                     let ox0 = lx0 - 0.5;
                     let oy0 = ly0 - 0.5;
                     let ox1 = lx1 + 0.5;
                     let oy1 = ly1 + 0.5;
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy0), uv: egui::pos2(0.002, 0.002), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy0), uv: egui::pos2(0.998, 0.002), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy1), uv: egui::pos2(0.998, 0.998), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy1), uv: egui::pos2(0.002, 0.998), color: egui::Color32::WHITE });
+                    let u0 = uv_rect.min.x + 0.001 * uv_rect.width();
+                    let v0 = uv_rect.min.y + 0.001 * uv_rect.height();
+                    let u1 = uv_rect.max.x - 0.001 * uv_rect.width();
+                    let v1 = uv_rect.max.y - 0.001 * uv_rect.height();
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy0), uv: egui::pos2(u0, v0), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy0), uv: egui::pos2(u1, v0), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy1), uv: egui::pos2(u1, v1), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy1), uv: egui::pos2(u0, v1), color: egui::Color32::WHITE });
                     mp.add(egui::Shape::mesh(mesh));
                     any_drawn = true;
                 }
