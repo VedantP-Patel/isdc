@@ -199,10 +199,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Modern Fighter-Jet / Game-Grade Vector HUD (Ace Combat 7 / F-35 / Star Citizen style)
         let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-        if (abs(p.x) < 0.30 && abs(p.y) < 0.30) {
+        if (abs(p.x) < 0.26 && abs(p.y) < 0.22) {
             let c_r = cos(u.roll_rad);
             let s_r = sin(u.roll_rad);
-            let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, u.pitch_rad * 0.32);
+            let pitch_off = clamp(u.pitch_rad * 0.16, -0.14, 0.14);
+            let rp = vec2<f32>(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2<f32>(0.0, pitch_off);
+            let ladder_window = smoothstep(0.20, 0.13, abs(p.y));
 
             // Horizon line + classic downward staple ticks
             let d_h = min(
@@ -237,8 +239,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 )
             );
             let d_ladder = min(d_h, min(d_p1, d_p2));
-            let ladder_shadow = 1.0 - smoothstep(0.0012, 0.0028, d_ladder);
-            let ladder_line = 1.0 - smoothstep(0.0005, 0.0015, d_ladder);
+            let ladder_shadow = (1.0 - smoothstep(0.0012, 0.0028, d_ladder)) * ladder_window;
+            let ladder_line = (1.0 - smoothstep(0.0005, 0.0015, d_ladder)) * ladder_window;
             col = mix(col, vec3<f32>(0.02, 0.03, 0.04), ladder_shadow * 0.40);
             col = mix(col, vec3<f32>(0.92, 0.96, 1.0), ladder_line * 0.62);
 
