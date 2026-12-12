@@ -364,42 +364,84 @@ pub fn draw_slippy_map(
     style: MapStyle,
     offline_only: bool,
 ) {
+    draw_slippy_map_ex(ctx, painter, rect, tiles, center_lat, center_lon, zoom, style, offline_only, 0.0, 1.0);
+}
+
+/// Renders real slippy map tiles with smooth rotation (`rotation_rad` for Nose-Lock) and `scale_mul` (speed-adaptive zoom).
+pub fn draw_slippy_map_ex(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tiles: &mut MapTileManager,
+    center_lat: f64,
+    center_lon: f64,
+    zoom: u8,
+    style: MapStyle,
+    offline_only: bool,
+    rotation_rad: f32,
+    scale_mul: f32,
+) {
     let mp = painter.with_clip_rect(rect);
     mp.rect_filled(rect, 0.0, egui::Color32::from_rgb(15, 19, 27));
 
     let (cx_frac, cy_frac) = lat_lon_to_tile_frac(center_lat, center_lon, zoom);
     let center_tx = cx_frac.floor() as i64;
     let center_ty = cy_frac.floor() as i64;
-    let sub_x = (cx_frac - cx_frac.floor()) as f32 * 256.0;
-    let sub_y = (cy_frac - cy_frac.floor()) as f32 * 256.0;
+    let tile_px = 256.0 * scale_mul.clamp(0.45, 1.8);
+    let sub_x = (cx_frac - cx_frac.floor()) as f32 * tile_px;
+    let sub_y = (cy_frac - cy_frac.floor()) as f32 * tile_px;
 
-    let half_tiles_x = ((rect.width() * 0.5) / 256.0).ceil() as i64 + 1;
-    let half_tiles_y = ((rect.height() * 0.5) / 256.0).ceil() as i64 + 1;
+    let half_diag = (rect.width().hypot(rect.height()) * 0.5 / tile_px).ceil() as i64 + 1;
     let n_tiles = 1i64 << zoom;
+    let (sin_r, cos_r) = rotation_rad.sin_cos();
+    let c = rect.center();
 
     let mut any_drawn = false;
-    for dy in -half_tiles_y..=half_tiles_y {
-        for dx in -half_tiles_x..=half_tiles_x {
+    for dy in -half_diag..=half_diag {
+        for dx in -half_diag..=half_diag {
             let ty = center_ty + dy;
             if ty < 0 || ty >= n_tiles {
                 continue;
             }
             let tx = (center_tx + dx).rem_euclid(n_tiles);
-            let px = rect.center().x + (dx as f32 * 256.0) - sub_x;
-            let py = rect.center().y + (dy as f32 * 256.0) - sub_y;
-            let tile_rect = egui::Rect::from_min_size(egui::pos2(px, py), egui::vec2(256.0, 256.0));
-            if !tile_rect.intersects(rect) {
-                continue;
-            }
+            let lx0 = (dx as f32 * tile_px) - sub_x;
+            let ly0 = (dy as f32 * tile_px) - sub_y;
+            let lx1 = lx0 + tile_px;
+            let ly1 = ly0 + tile_px;
+
             let key = TileKey { style, z: zoom, x: tx as u32, y: ty as u32 };
             if let Some(tex) = tiles.get_or_request(ctx, key, offline_only) {
-                mp.image(
-                    tex.id(),
-                    tile_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-                any_drawn = true;
+                if rotation_rad.abs() < 1e-4 {
+                    let tile_rect = egui::Rect::from_min_max(
+                        egui::pos2(c.x + lx0, c.y + ly0),
+                        egui::pos2(c.x + lx1, c.y + ly1),
+                    );
+                    if tile_rect.intersects(rect) {
+                        mp.image(
+                            tex.id(),
+                            tile_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        any_drawn = true;
+                    }
+                } else {
+                    let rot_pt = |lx: f32, ly: f32| -> egui::Pos2 {
+                        egui::pos2(c.x + lx * cos_r - ly * sin_r, c.y + lx * sin_r + ly * cos_r)
+                    };
+                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    mesh.add_rect_with_uv(
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                    mesh.vertices[0].pos = rot_pt(lx0, ly0);
+                    mesh.vertices[1].pos = rot_pt(lx1, ly0);
+                    mesh.vertices[2].pos = rot_pt(lx1, ly1);
+                    mesh.vertices[3].pos = rot_pt(lx0, ly1);
+                    mp.add(egui::Shape::mesh(mesh));
+                    any_drawn = true;
+                }
             }
         }
     }

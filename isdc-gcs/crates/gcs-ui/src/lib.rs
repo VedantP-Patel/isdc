@@ -22,7 +22,7 @@ use gcs_vision::phone_bridge::LiveFrame;
 use gcs_vision::postprocess::build_mars_report;
 use gcs_vision::recorder::{BookmarkRecord, FlightRecorder};
 use gcs_vision::{compute_loupe_roi, VisionPipelineConfig};
-use map_tiles::{draw_slippy_map, enumerate_area_tiles, meters_per_pixel, MapStyle, MapTileManager};
+use map_tiles::{draw_slippy_map, draw_slippy_map_ex, enumerate_area_tiles, meters_per_pixel, MapStyle, MapTileManager};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -375,6 +375,10 @@ pub struct GcsApp {
     map_center_lat: f64,
     map_center_lon: f64,
     map_follow_drone: bool,
+    map_nose_up: bool,
+    map_scale_spring: SpringF32,
+    map_rot_spring: SpringF32,
+    is_fullscreen: bool,
 }
 
 impl GcsApp {
@@ -435,6 +439,10 @@ impl GcsApp {
             map_center_lat: 12.8231,
             map_center_lon: 77.5102,
             map_follow_drone: true,
+            map_nose_up: false,
+            map_scale_spring: SpringF32::new(1.0),
+            map_rot_spring: SpringF32::new(0.0),
+            is_fullscreen: false,
         }
     }
 }
@@ -577,18 +585,28 @@ fn draw_bottom_dock(
         }
     }
 
-    // Right: Pilot label + rounded-square avatar badge
+    // Right: Fullscreen toggle [FS] + Pilot label + rounded-square avatar badge
     let av_rect = egui::Rect::from_center_size(egui::pos2(dock_rect.right() - 24.0, dock_rect.center().y), egui::vec2(28.0, 28.0));
     dp.rect_filled(av_rect, 7.0, theme::BG_ELEVATED);
     dp.rect_stroke(av_rect, 7.0, egui::Stroke::new(1.2_f32, theme::ACCENT_LIME));
     dp.text(av_rect.center(), egui::Align2::CENTER_CENTER, "P1", egui::FontId::monospace(10.5), theme::ACCENT_LIME);
+    let fs_rect = egui::Rect::from_center_size(egui::pos2(av_rect.left() - 22.0, dock_rect.center().y), egui::vec2(26.0, 26.0));
+    let fs_resp = ui.interact(fs_rect, ui.id().with("dock_fs_btn"), egui::Sense::click()).on_hover_text("Toggle Fullscreen (F11)");
+    dp.rect_filled(fs_rect, 6.0, theme::BG_ELEVATED);
+    dp.rect_stroke(fs_rect, 6.0, egui::Stroke::new(1.0_f32, if fs_resp.hovered() { theme::ACCENT_LIME } else { theme::BORDER_HAIRLINE }));
+    dp.text(fs_rect.center(), egui::Align2::CENTER_CENTER, "FS", egui::FontId::monospace(9.5), theme::TEXT_PRIMARY);
+    if fs_resp.clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+            !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)),
+        ));
+    }
     let pwr_lbl = match power_profile {
         PowerProfile::CompetitionMax => "COMP MAX",
         PowerProfile::Auto => "AUTO",
         PowerProfile::Eco => "ECO",
     };
     dp.text(
-        egui::pos2(av_rect.left() - 10.0, dock_rect.center().y),
+        egui::pos2(fs_rect.left() - 10.0, dock_rect.center().y),
         egui::Align2::RIGHT_CENTER,
         format!("ISDC-PILOT • {} • {:.0} FPS", pwr_lbl, fps_ema),
         egui::FontId::proportional(13.0),
@@ -637,6 +655,13 @@ impl eframe::App for GcsApp {
         let raw_speed_kmh = (snap.telemetry.vx_mps * snap.telemetry.vx_mps + snap.telemetry.vy_mps * snap.telemetry.vy_mps).sqrt() * 3.6;
         let speed_smooth = self.speed_spring.step(raw_speed_kmh, dt, 14.0, reduced_motion);
         let bat_smooth = self.bat_spring.step(snap.telemetry.battery_remaining_pct.min(100) as f32, dt, 12.0, reduced_motion);
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.is_fullscreen = !self.is_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.map_nose_up = !self.map_nose_up;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
             let next = match snap.local_power_profile {
                 PowerProfile::CompetitionMax => PowerProfile::Auto,
@@ -1387,11 +1412,17 @@ impl eframe::App for GcsApp {
                         p.line_segment([ring_c + egui::vec2(12.0, -8.0), ring_c + egui::vec2(-12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
                         p.circle_filled(ring_c, 4.5, egui::Color32::WHITE);
 
-                        // 4. BOTTOM-LEFT GTA-6 REAL MAP CORNER MINIMAP
+                        // 4. BOTTOM-LEFT GTA-6 REAL MAP CORNER MINIMAP (North-Lock / Nose-Lock + Speed-Adaptive Zoom)
                         let map_rect = egui::Rect::from_min_size(
                             egui::pos2(vid_rect.left() + 18.0, vid_rect.bottom() - 208.0),
                             egui::vec2(232.0, 138.0),
                         );
+                        let n_pill = egui::Rect::from_center_size(egui::pos2(map_rect.center().x, map_rect.top()), egui::vec2(34.0, 15.0));
+                        let n_resp = ui.interact(n_pill, ui.id().with("gta6_north_nose"), egui::Sense::click()).on_hover_text("Toggle Lock North (N) / Lock Nose (HDG) [M]");
+                        if n_resp.clicked() {
+                            self.map_nose_up = !self.map_nose_up;
+                        }
+
                         let map_resp = ui.interact(map_rect, ui.id().with("gta6_minimap"), egui::Sense::click()).on_hover_text("Click: Cycle Dark/Satellite/Street • Scroll: Zoom");
                         if map_resp.clicked() {
                             self.map_style = self.map_style.next();
@@ -1405,7 +1436,13 @@ impl eframe::App for GcsApp {
                             }
                         }
 
-                        draw_slippy_map(
+                        // GTA-style speed-adaptive zoom out as velocity increases
+                        let target_scale = (1.0 - (speed_smooth / 65.0).clamp(0.0, 0.45)).clamp(0.55, 1.0);
+                        let map_scale = self.map_scale_spring.step(target_scale, dt, 6.0, reduced_motion);
+                        let target_rot = if self.map_nose_up { -snap.telemetry.yaw_rad } else { 0.0 };
+                        let map_rot = self.map_rot_spring.step(target_rot, dt, 10.0, reduced_motion);
+
+                        draw_slippy_map_ex(
                             ctx,
                             p,
                             map_rect,
@@ -1415,18 +1452,20 @@ impl eframe::App for GcsApp {
                             self.map_zoom,
                             self.map_style,
                             self.offline_only,
+                            map_rot,
+                            map_scale,
                         );
                         p.rect_stroke(map_rect, 3.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70)));
 
-                        // 50m Survey Ring & Yaw-Rotated Drone Chevron + Heading Cone
+                        // 50m Survey Ring & Drone Chevron + Heading Cone
                         let mc = map_rect.center();
-                        let mpp = meters_per_pixel(snap.telemetry.gps_lat, self.map_zoom).max(0.05) as f32;
+                        let mpp = (meters_per_pixel(snap.telemetry.gps_lat, self.map_zoom).max(0.05) as f32) / map_scale.max(0.4);
                         let r_50m = (50.0 / mpp).clamp(12.0, 58.0);
                         p.circle_stroke(mc, r_50m, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 120)));
 
-                        let yaw = snap.telemetry.yaw_rad;
+                        let chevron_yaw = if self.map_nose_up { 0.0 } else { snap.telemetry.yaw_rad };
                         let rot = |v: egui::Vec2| -> egui::Pos2 {
-                            mc + egui::vec2(v.x * yaw.cos() - v.y * yaw.sin(), v.x * yaw.sin() + v.y * yaw.cos())
+                            mc + egui::vec2(v.x * chevron_yaw.cos() - v.y * chevron_yaw.sin(), v.x * chevron_yaw.sin() + v.y * chevron_yaw.cos())
                         };
                         p.add(egui::Shape::convex_polygon(
                             vec![mc, rot(egui::vec2(-16.0, -34.0)), rot(egui::vec2(16.0, -34.0))],
@@ -1439,7 +1478,7 @@ impl eframe::App for GcsApp {
                             egui::Stroke::new(1.2_f32, theme::BG_DOCK),
                         ));
 
-                        // Top-left Mode/Style badge & North badge
+                        // Top-left Mode/Style badge & North/Nose-Lock pill
                         p.text(
                             map_rect.min + egui::vec2(6.0, 5.0),
                             egui::Align2::LEFT_TOP,
@@ -1447,9 +1486,15 @@ impl eframe::App for GcsApp {
                             egui::FontId::monospace(9.0),
                             theme::ACCENT_LIME,
                         );
-                        let n_pill = egui::Rect::from_center_size(egui::pos2(map_rect.center().x, map_rect.top()), egui::vec2(16.0, 14.0));
-                        p.rect_filled(n_pill, 2.0, theme::BG_DOCK);
-                        p.text(n_pill.center(), egui::Align2::CENTER_CENTER, "N", egui::FontId::monospace(9.5), egui::Color32::WHITE);
+                        p.rect_filled(n_pill, 3.0, theme::BG_DOCK);
+                        p.rect_stroke(n_pill, 3.0, egui::Stroke::new(1.0_f32, if self.map_nose_up { theme::ACCENT_LIME } else { theme::BORDER_HAIRLINE }));
+                        p.text(
+                            n_pill.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if self.map_nose_up { "HDG" } else { "N" },
+                            egui::FontId::monospace(9.0),
+                            if self.map_nose_up { theme::ACCENT_LIME } else { egui::Color32::WHITE },
+                        );
 
                         // GTA-6 Bottom Dual Micro-Bars (Battery % + LoRa/AGL)
                         let bar_y = map_rect.bottom() - 6.0;

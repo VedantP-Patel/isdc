@@ -139,7 +139,7 @@ fn main() -> eframe::Result<()> {
                 .find(|p| p.exists());
                 let detector = LiveDetector::load(onnx_path);
                 let mut last_seq = 0u64;
-                loop {
+            loop {
                     let next_item = ai_in.lock().ok().and_then(|g| g.clone());
                     if let Some((cam_id, frame)) = next_item {
                         if frame.seq != last_seq {
@@ -188,6 +188,8 @@ fn main() -> eframe::Result<()> {
             let mut sys_pwr = query_system_power();
             let mut panel_hz = query_display_refresh_hz();
 
+            let mut home_alt_m: Option<f32> = None;
+            let mut home_alt_m: Option<f32> = None;
             loop {
                 while let Ok(p) = pwr_rx.try_recv() {
                     power_profile = p;
@@ -255,7 +257,12 @@ fn main() -> eframe::Result<()> {
                                 telem.gps_lon = lon;
                             }
                             if let Some(alt_m) = s.alt_m {
-                                telem.agl_ft = (alt_m * 3.28084).max(0.0);
+                                let base = *home_alt_m.get_or_insert(alt_m);
+                                telem.agl_ft = ((alt_m - base) * 3.28084).max(0.0);
+                            }
+                            if let Some(spd) = s.speed_mps {
+                                telem.vx_mps = spd.max(0.0);
+                                telem.vy_mps = 0.0;
                             }
                             if let Some(bp) = s.battery_pct {
                                 telem.battery_remaining_pct = bp;
