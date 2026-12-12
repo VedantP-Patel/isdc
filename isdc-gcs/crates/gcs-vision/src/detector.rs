@@ -313,15 +313,15 @@ impl LiveDetector {
                 let is_camo = d_luma < 0.08 && (corner_2d > 0.012 || d_var > 0.025 || d_chroma > 0.06);
                 camo_flag[idx] = is_camo;
 
-                let small_crisp = peak_g > 0.22
-                    && (d_luma > 0.065 || d_chroma > 0.08 || cell_var[idx] > 0.028)
-                    && corner_2d > 0.010;
-                let strong_2d = sc > 0.42
-                    && (cell_var[idx] > 0.032
-                        || d_luma > 0.16
-                        || cell_sat[idx] > 0.28
-                        || corner_2d > 0.022);
-                if strong_2d || small_crisp {
+                let small_crisp = peak_g > 0.24
+                    && (d_luma > 0.07 || d_chroma > 0.085 || cell_var[idx] > 0.030)
+                    && corner_2d > 0.011;
+                let strong_2d = sc > 0.50
+                    && (cell_var[idx] > 0.036
+                        || d_luma > 0.18
+                        || cell_sat[idx] > 0.30
+                        || corner_2d > 0.025);
+                if (gx > 0 && gx + 1 < GW && gy > 0 && gy + 1 < GH) && (strong_2d || small_crisp) {
                     active[idx] = true;
                 }
             }
@@ -430,8 +430,9 @@ impl LiveDetector {
             }
         }
 
+        boxes.retain(|b| b.confidence >= 0.62);
         boxes.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        boxes.truncate(8);
+        boxes.truncate(5);
         for (i, b) in boxes.iter_mut().enumerate() {
             b.id = (i + 1) as u32;
         }

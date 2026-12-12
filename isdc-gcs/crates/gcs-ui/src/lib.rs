@@ -28,11 +28,11 @@ use gcs_protocol::{
 use gcs_scheduler::AssignmentTable;
 use gcs_vision::phone_bridge::LiveFrame;
 use gcs_vision::postprocess::build_mars_report;
-use gcs_vision::recorder::{BookmarkRecord, FlightRecorder};
+use gcs_vision::recorder::{format_srt_cue, BookmarkRecord, FlightRecorder};
 use gcs_vision::{compute_loupe_roi, VisionPipelineConfig};
 use map_tiles::{draw_slippy_map, draw_slippy_map_ex, enumerate_area_tiles, meters_per_pixel, MapStyle, MapTileManager};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use triple_buffer::Output;
@@ -205,6 +205,8 @@ pub struct HudSnapshot {
     pub multi_pos: MultiSourcePositions,
     pub adsb_targets: Vec<AdsbTarget>,
     pub mp_param_meta: Option<Arc<Vec<ParamMetaItem>>>,
+    pub cam1_fps: f32,
+    pub cam2_fps: f32,
 }
 
 #[repr(C)]
@@ -504,6 +506,7 @@ pub struct GcsApp {
     hover_thr_est: f32,
     gyro_lpf_hz: f32,
     log_sub_tab: LogSubTab,
+    log_suite_active: bool,
     preflight_open: bool,
     show_ar_path: bool,
     vision_lut: VisionLutMode,
@@ -514,6 +517,13 @@ pub struct GcsApp {
     log_scan_report: Option<String>,
     mp_meta_loaded: Vec<ParamMetaItem>,
     mp_meta_synced: bool,
+    last_param_filter: String,
+    last_mp_count: usize,
+    cached_param_matches: Vec<usize>,
+    hud_active: Arc<AtomicBool>,
+    rec_start: Option<Instant>,
+    last_srt_sec: u64,
+    snap_toast: Option<(String, Instant)>,
 }
 
 impl GcsApp {
@@ -523,6 +533,7 @@ impl GcsApp {
         power_override_tx: std::sync::mpsc::Sender<PowerProfile>,
         cam_swap_tx: std::sync::mpsc::Sender<bool>,
         bench_tx: std::sync::mpsc::Sender<BenchCommand>,
+        hud_active: Arc<AtomicBool>,
     ) -> Self {
         theme::apply_tactical_theme(&cc.egui_ctx);
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
@@ -606,6 +617,7 @@ impl GcsApp {
             hover_thr_est: 0.35,
             gyro_lpf_hz: 20.0,
             log_sub_tab: LogSubTab::ParamsAndDiff,
+            log_suite_active: false,
             preflight_open: false,
             show_ar_path: true,
             vision_lut: VisionLutMode::TrueColor,
@@ -616,6 +628,13 @@ impl GcsApp {
             log_scan_report: None,
             mp_meta_loaded: Vec::new(),
             mp_meta_synced: false,
+            last_param_filter: String::from("\x00"),
+            last_mp_count: usize::MAX,
+            cached_param_matches: Vec::new(),
+            hud_active,
+            rec_start: None,
+            last_srt_sec: u64::MAX,
+            snap_toast: None,
         }
     }
 }
@@ -1082,6 +1101,54 @@ impl eframe::App for GcsApp {
             };
             let _ = self.power_override_tx.send(next);
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            let snap_dir = PathBuf::from(&self.output_dir).join("snaps");
+            let _ = std::fs::create_dir_all(&snap_dir);
+            let ts_ms = self.start_time.elapsed().as_millis() as u64;
+            let meta = serde_json::json!({
+                "timestamp_ms": ts_ms,
+                "gps_lat": snap.telemetry.gps_lat,
+                "gps_lon": snap.telemetry.gps_lon,
+                "agl_ft": snap.telemetry.agl_ft,
+                "yaw_deg": snap.telemetry.yaw_rad.to_degrees(),
+                "detections": snap.detections.boxes.len(),
+            });
+            let path = snap_dir.join(format!("snap_{ts_ms}.json"));
+            if let Ok(js) = serde_json::to_string_pretty(&meta) {
+                let _ = std::fs::write(&path, js);
+                self.snap_toast = Some((format!("SNAP SAVED ({ts_ms})"), Instant::now()));
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+            self.recording = !self.recording;
+            if self.recording {
+                self.rec_start = Some(Instant::now());
+                self.last_srt_sec = u64::MAX;
+                let rec_path = PathBuf::from(&self.output_dir).join("flight_bookmarks.jsonl");
+                self.recorder = Some(FlightRecorder::spawn(rec_path));
+            } else {
+                self.rec_start = None;
+                self.recorder = None;
+            }
+        }
+        if self.recording {
+            if let Some(rs) = self.rec_start {
+                let sec = rs.elapsed().as_secs();
+                if sec != self.last_srt_sec {
+                    self.last_srt_sec = sec;
+                    let srt_path = PathBuf::from(&self.output_dir).join("flight_telemetry.srt");
+                    if let Some(p) = srt_path.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let cue = format_srt_cue((sec + 1) as usize, sec, &snap.telemetry, snap.wind.speed_mps, snap.detections.boxes.len());
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&srt_path) {
+                        use std::io::Write;
+                        let _ = f.write_all(cue.as_bytes());
+                    }
+                }
+            }
+        }
+        self.hud_active.store(self.active_tab == ActiveTab::FlightHud, Ordering::Relaxed);
 
         let wrap_target = |current: f32, target: f32| -> f32 {
             let mut d = (target - current) % std::f32::consts::TAU;
@@ -1611,9 +1678,9 @@ impl eframe::App for GcsApp {
                     .show(ctx, |ui| {
                         ui.set_opacity(tab_t.clamp(0.15, 1.0));
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.heading("Mission Planner 3D Calibration & Bench Suite");
-                            ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading("Bench & Calibration Suite");
+                            ui.add_space(10.0);
                             for sub in [
                                 CalSubTab::Accel6Axis,
                                 CalSubTab::Compass3D,
@@ -1622,8 +1689,22 @@ impl eframe::App for GcsApp {
                                 CalSubTab::FlightModes,
                                 CalSubTab::PidTune,
                             ] {
-                                if ui.selectable_label(self.cal_3d.active_subtab == sub, sub.label()).clicked() {
+                                if ui.selectable_label(!self.log_suite_active && self.cal_3d.active_subtab == sub, sub.label()).clicked() {
+                                    self.log_suite_active = false;
                                     self.cal_3d.active_subtab = sub;
+                                }
+                            }
+                            ui.separator();
+                            for (st, lbl) in [
+                                (LogSubTab::ParamsAndDiff, "Params & Diff"),
+                                (LogSubTab::ServoAndFailsafe, "Servo & Failsafe"),
+                                (LogSubTab::NotchAndTune, "Notch & Tune"),
+                                (LogSubTab::MavlinkInspector, "MAVLink Inspector"),
+                                (LogSubTab::HealthAndLogs, "Health & Logs"),
+                            ] {
+                                if ui.selectable_label(self.log_suite_active && self.log_sub_tab == st, lbl).clicked() {
+                                    self.log_suite_active = true;
+                                    self.log_sub_tab = st;
                                 }
                             }
                         });
@@ -1641,6 +1722,7 @@ impl eframe::App for GcsApp {
                         ui.add_space(6.0);
                         ui.set_opacity((tab_t * sub_t).clamp(0.2, 1.0));
 
+                        if !self.log_suite_active {
                         match self.cal_3d.active_subtab {
                             CalSubTab::Accel6Axis => {
                                 ui.columns(2, |cols| {
@@ -1892,31 +1974,14 @@ impl eframe::App for GcsApp {
                                 });
                             }
                         }
-
-                        ui.add_space(12.0);
+                        } else {
                         bento_card().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.heading("Engineering, Tuning & Diagnostics Suite");
-                                ui.add_space(12.0);
-                                for (st, lbl) in [
-                                    (LogSubTab::ParamsAndDiff, "Params & Diff"),
-                                    (LogSubTab::ServoAndFailsafe, "Servo & Failsafe"),
-                                    (LogSubTab::NotchAndTune, "Notch & Tune"),
-                                    (LogSubTab::MavlinkInspector, "MAVLink Inspector"),
-                                    (LogSubTab::HealthAndLogs, "Health & Logs"),
-                                ] {
-                                    if ui.selectable_label(self.log_sub_tab == st, lbl).clicked() {
-                                        self.log_sub_tab = st;
-                                    }
-                                }
-                            });
                             if let Some(ref st) = snap.fc_statustext {
                                 ui.colored_label(theme::ACCENT_LIME, format!("FC STATUSTEXT: {st}"));
                             }
                             if let Some(ref bs) = self.bench_status {
                                 ui.colored_label(theme::SEMANTIC_SAFE, bs);
                             }
-                            ui.separator();
 
                             match self.log_sub_tab {
                                 LogSubTab::ParamsAndDiff => {
@@ -1950,45 +2015,56 @@ impl eframe::App for GcsApp {
                                     let q = self.param_filter.trim().to_uppercase();
                                     let mp_count = self.mp_meta_loaded.len();
                                     if mp_count > 0 {
-                                        ui.colored_label(theme::ACCENT_LIME, format!("Mission Planner XML Dictionary Active: {mp_count} ArduPilot parameters loaded (showing up to 40 matches)"));
-                                    }
-                                    egui::Grid::new("param_meta_grid").striped(true).num_columns(6).show(ui, |ui| {
-                                        ui.strong("Parameter");
-                                        ui.strong("Display Name");
-                                        ui.strong("FC / Default");
-                                        ui.strong("Range / Units");
-                                        ui.strong("Edit");
-                                        ui.strong("Description");
-                                        ui.end_row();
-                                        if mp_count > 0 {
-                                            let mut shown = 0usize;
-                                            for meta in &self.mp_meta_loaded {
-                                                if !q.is_empty() && !meta.name.contains(&q) && !meta.display_name.to_uppercase().contains(&q) {
-                                                    continue;
-                                                }
-                                                let cur_val = snap.fc_params.get(&meta.name).copied().unwrap_or(meta.default_val);
-                                                let buf = self.param_edit_buf.entry(meta.name.clone()).or_insert_with(|| format!("{cur_val:.4}"));
-                                                ui.monospace(&meta.name);
-                                                ui.label(&meta.display_name);
-                                                ui.monospace(format!("{cur_val:.4}"));
-                                                ui.monospace(format!("{} {}", meta.range, meta.units));
-                                                ui.horizontal(|ui| {
-                                                    ui.add_sized([72.0, 18.0], egui::TextEdit::singleline(buf));
-                                                    if ui.add_enabled(bench_unlocked, egui::Button::new("Write")).clicked() {
-                                                        if let Ok(v) = buf.trim().parse::<f32>() {
-                                                            let _ = self.bench_tx.send(BenchCommand::SetParam(meta.name.clone(), v));
-                                                            self.bench_status = Some(format!("Sent PARAM_SET {} = {v}", meta.name));
-                                                        }
-                                                    }
-                                                });
-                                                ui.colored_label(theme::TEXT_MUTED, &meta.description);
+                                        if self.last_param_filter != q || self.last_mp_count != mp_count {
+                                            self.last_param_filter = q.clone();
+                                            self.last_mp_count = mp_count;
+                                            self.cached_param_matches = self.mp_meta_loaded.iter().enumerate()
+                                                .filter(|(_, m)| q.is_empty() || m.name.contains(&q) || m.display_name.to_uppercase().contains(&q))
+                                                .map(|(i, _)| i)
+                                                .collect();
+                                        }
+                                        let matching = &self.cached_param_matches;
+                                        ui.colored_label(theme::ACCENT_LIME, format!("Mission Planner XML Dictionary: {mp_count} ArduPilot parameters ({} matching)", matching.len()));
+                                        egui::ScrollArea::vertical().id_salt("mp_params_scroll").max_height(460.0).show_rows(ui, 24.0, matching.len(), |ui, row_range| {
+                                            egui::Grid::new("param_meta_grid").striped(true).num_columns(6).show(ui, |ui| {
+                                                ui.strong("Parameter");
+                                                ui.strong("Display Name");
+                                                ui.strong("FC / Default");
+                                                ui.strong("Range / Units");
+                                                ui.strong("Edit");
+                                                ui.strong("Description");
                                                 ui.end_row();
-                                                shown += 1;
-                                                if shown >= 40 {
-                                                    break;
+                                                for idx in &matching[row_range] {
+                                                    let meta = &self.mp_meta_loaded[*idx];
+                                                    let cur_val = snap.fc_params.get(&meta.name).copied().unwrap_or(meta.default_val);
+                                                    let buf = self.param_edit_buf.entry(meta.name.clone()).or_insert_with(|| format!("{cur_val:.4}"));
+                                                    ui.monospace(&meta.name);
+                                                    ui.label(&meta.display_name);
+                                                    ui.monospace(format!("{cur_val:.4}"));
+                                                    ui.monospace(format!("{} {}", meta.range, meta.units));
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_sized([72.0, 18.0], egui::TextEdit::singleline(buf));
+                                                        if ui.add_enabled(bench_unlocked, egui::Button::new("Write")).clicked() {
+                                                            if let Ok(v) = buf.trim().parse::<f32>() {
+                                                                let _ = self.bench_tx.send(BenchCommand::SetParam(meta.name.clone(), v));
+                                                                self.bench_status = Some(format!("Sent PARAM_SET {} = {v}", meta.name));
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add(egui::Label::new(egui::RichText::new(&meta.description).color(theme::TEXT_MUTED)).wrap());
+                                                    ui.end_row();
                                                 }
-                                            }
-                                        } else {
+                                            });
+                                        });
+                                    } else {
+                                        egui::Grid::new("param_meta_grid").striped(true).num_columns(6).show(ui, |ui| {
+                                            ui.strong("Parameter");
+                                            ui.strong("Display Name");
+                                            ui.strong("FC / Default");
+                                            ui.strong("Range / Units");
+                                            ui.strong("Edit");
+                                            ui.strong("Description");
+                                            ui.end_row();
                                             for meta in &self.param_meta {
                                                 if !q.is_empty() && !meta.name.contains(&q) && !meta.display_name.to_uppercase().contains(&q) {
                                                     continue;
@@ -2008,11 +2084,11 @@ impl eframe::App for GcsApp {
                                                         }
                                                     }
                                                 });
-                                                ui.colored_label(theme::TEXT_MUTED, meta.description);
+                                                ui.add(egui::Label::new(egui::RichText::new(meta.description).color(theme::TEXT_MUTED)).wrap());
                                                 ui.end_row();
                                             }
-                                        }
-                                    });
+                                        });
+                                    }
                                 }
                                 LogSubTab::ServoAndFailsafe => {
                                     ui.columns(2, |cols| {
@@ -2173,6 +2249,7 @@ impl eframe::App for GcsApp {
                                 }
                             }
                         });
+                        }
                         });
                     });
             }
@@ -2184,7 +2261,7 @@ impl eframe::App for GcsApp {
                         let vid_rect = ui.available_rect_before_wrap();
                         ui.allocate_rect(vid_rect, egui::Sense::hover());
 
-                        let loupe_roi = if let Some(pid) = self.pinned_target_id {
+                        let mut loupe_roi = if let Some(pid) = self.pinned_target_id {
                             snap.detections.boxes.iter().find(|b| b.id == pid).map(|b| {
                                 let cx = 0.5 * (b.bbox_norm[0] + b.bbox_norm[2]);
                                 let cy = 0.5 * (b.bbox_norm[1] + b.bbox_norm[3]);
@@ -2196,6 +2273,19 @@ impl eframe::App for GcsApp {
                         } else {
                             compute_loupe_roi(&snap.detections, self.vision_cfg.loupe_zoom)
                         }.unwrap_or([0.375, 0.375, 0.625, 0.625]);
+
+                        // Aspect-correct loupe_roi so portrait/landscape targets never stretch in the 4x Loupe
+                        if let Some(ref f) = snap.cam1_frame {
+                            let cam_aspect = f.width.max(1) as f32 / f.height.max(1) as f32;
+                            let loupe_box_aspect = (0.22 * vid_rect.width()) / (0.26 * vid_rect.height()).max(1.0);
+                            let cx = 0.5 * (loupe_roi[0] + loupe_roi[2]);
+                            let cy = 0.5 * (loupe_roi[1] + loupe_roi[3]);
+                            let half_w = 0.5 * (loupe_roi[2] - loupe_roi[0]);
+                            let half_h = (half_w * cam_aspect / loupe_box_aspect).clamp(0.04, 0.45);
+                            let x0 = (cx - half_w).clamp(0.0, 1.0 - 2.0 * half_w);
+                            let y0 = (cy - half_h).clamp(0.0, 1.0 - 2.0 * half_h);
+                            loupe_roi = [x0, y0, x0 + 2.0 * half_w, y0 + 2.0 * half_h];
+                        }
 
                         let alert_level = if snap.telemetry.agl_ft >= 25.0 || snap.lora.state == KillSwitchState::Triggered {
                             2.0
@@ -2651,36 +2741,75 @@ impl eframe::App for GcsApp {
                             }
                         }
 
-                        // Yellow Corner-Bracket Detections (from live detector)
-                        for b in &snap.detections.boxes {
-                            let x0 = vid_rect.left() + b.bbox_norm[0] * vid_rect.width();
-                            let y0 = vid_rect.top() + b.bbox_norm[1] * vid_rect.height();
-                            let x1 = vid_rect.left() + b.bbox_norm[2] * vid_rect.width();
-                            let y1 = vid_rect.top() + b.bbox_norm[3] * vid_rect.height();
-                            let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
-                            let is_pinned = self.pinned_target_id == Some(b.id);
-                            let box_col = if is_pinned { egui::Color32::from_rgb(0, 229, 255) } else { theme::ACCENT_LIME };
-                            let st = egui::Stroke::new(if is_pinned { 2.6_f32 } else { 2.0_f32 }, box_col);
-                            p.line_segment([egui::pos2(x0, y0), egui::pos2(x0 + c_len, y0)], st);
-                            p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y0 + c_len)], st);
-                            p.line_segment([egui::pos2(x1, y0), egui::pos2(x1 - c_len, y0)], st);
-                            p.line_segment([egui::pos2(x1, y0), egui::pos2(x1, y0 + c_len)], st);
-                            p.line_segment([egui::pos2(x0, y1), egui::pos2(x0 + c_len, y1)], st);
-                            p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
-                            p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
-                            p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
-                            let pill_pos = egui::pos2(x0, (y0 - 20.0).max(vid_rect.top() + 24.0));
-                            let pill_txt = if is_pinned {
-                                format!("#{} {} {:.0}% [LOUPE]", b.id, b.label, b.confidence * 100.0)
+                        // Yellow Corner-Bracket Detections mapped strictly inside Cam 1's true aspect-preserved rect
+                        let cam1_pane = match self.layout_mode {
+                            CameraLayoutMode::SplitH => egui::Rect::from_min_max(vid_rect.min, egui::pos2(vid_rect.left() + vid_rect.width() * 0.499, vid_rect.bottom())),
+                            CameraLayoutMode::SplitV => egui::Rect::from_min_max(vid_rect.min, egui::pos2(vid_rect.right(), vid_rect.top() + vid_rect.height() * 0.498)),
+                            CameraLayoutMode::Focus70_30 => egui::Rect::from_min_max(vid_rect.min, egui::pos2(vid_rect.left() + vid_rect.width() * 0.699, vid_rect.bottom())),
+                            CameraLayoutMode::Cam2Only => egui::Rect::NOTHING,
+                            _ => vid_rect,
+                        };
+                        let cam1_draw_rect = if let Some(ref f) = snap.cam1_frame {
+                            if cam1_pane == egui::Rect::NOTHING {
+                                egui::Rect::NOTHING
                             } else {
-                                format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0)
-                            };
-                            draw_pill_label(p, pill_pos, &pill_txt, box_col);
-                            let pill_hit = egui::Rect::from_min_size(pill_pos, egui::vec2(145.0, 20.0));
-                            if ui.interact(pill_hit, ui.id().with(("det_pill", b.id)), egui::Sense::click()).clicked() {
-                                self.pinned_target_id = if is_pinned { None } else { Some(b.id) };
+                                let box_aspect = cam1_pane.width() / cam1_pane.height().max(1.0);
+                                let tex_aspect = f.width.max(1) as f32 / f.height.max(1) as f32;
+                                if box_aspect > tex_aspect {
+                                    let w = cam1_pane.height() * tex_aspect;
+                                    egui::Rect::from_center_size(cam1_pane.center(), egui::vec2(w, cam1_pane.height()))
+                                } else {
+                                    let h = cam1_pane.width() / tex_aspect;
+                                    egui::Rect::from_center_size(cam1_pane.center(), egui::vec2(cam1_pane.width(), h))
+                                }
+                            }
+                        } else {
+                            cam1_pane
+                        };
+
+                        if cam1_draw_rect != egui::Rect::NOTHING {
+                            for b in &snap.detections.boxes {
+                                let x0 = cam1_draw_rect.left() + b.bbox_norm[0] * cam1_draw_rect.width();
+                                let y0 = cam1_draw_rect.top() + b.bbox_norm[1] * cam1_draw_rect.height();
+                                let x1 = cam1_draw_rect.left() + b.bbox_norm[2] * cam1_draw_rect.width();
+                                let y1 = cam1_draw_rect.top() + b.bbox_norm[3] * cam1_draw_rect.height();
+                                let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
+                                let is_pinned = self.pinned_target_id == Some(b.id);
+                                let box_col = if is_pinned { egui::Color32::from_rgb(0, 229, 255) } else { theme::ACCENT_LIME };
+                                let st = egui::Stroke::new(if is_pinned { 2.6_f32 } else { 2.0_f32 }, box_col);
+                                p.line_segment([egui::pos2(x0, y0), egui::pos2(x0 + c_len, y0)], st);
+                                p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y0 + c_len)], st);
+                                p.line_segment([egui::pos2(x1, y0), egui::pos2(x1 - c_len, y0)], st);
+                                p.line_segment([egui::pos2(x1, y0), egui::pos2(x1, y0 + c_len)], st);
+                                p.line_segment([egui::pos2(x0, y1), egui::pos2(x0 + c_len, y1)], st);
+                                p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
+                                p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
+                                p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
+                                let pill_pos = egui::pos2(x0, (y0 - 20.0).max(cam1_draw_rect.top() + 24.0));
+                                let pill_txt = if is_pinned {
+                                    format!("#{} {} {:.0}% [LOUPE]", b.id, b.label, b.confidence * 100.0)
+                                } else {
+                                    format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0)
+                                };
+                                draw_pill_label(p, pill_pos, &pill_txt, box_col);
+                                let pill_hit = egui::Rect::from_min_size(pill_pos, egui::vec2(145.0, 20.0));
+                                if ui.interact(pill_hit, ui.id().with(("det_pill", b.id)), egui::Sense::click()).clicked() {
+                                    self.pinned_target_id = if is_pinned { None } else { Some(b.id) };
+                                }
                             }
                         }
+
+                        // Live REC MM:SS + C1/C2 Source FPS + Snap Toast
+                        if let Some(rs) = self.rec_start {
+                            let s = rs.elapsed().as_secs();
+                            draw_pill_label(p, egui::pos2(vid_rect.left() + 86.0, vid_rect.top() + 28.0), &format!("● REC {:02}:{:02} (.srt)", s / 60, s % 60), theme::SEMANTIC_CRIT);
+                        }
+                        if let Some((ref msg, ts)) = self.snap_toast {
+                            if ts.elapsed().as_secs_f32() < 2.5 {
+                                draw_pill_label(p, egui::pos2(vid_rect.left() + 86.0, vid_rect.top() + 50.0), msg, theme::ACCENT_LIME);
+                            }
+                        }
+                        draw_pill_label(p, egui::pos2(vid_rect.left() + 86.0, vid_rect.top() + 6.0), &format!("C1:{:.0}fps | C2:{:.0}fps | [S] Snap [R] Rec", snap.cam1_fps, snap.cam2_fps), theme::TEXT_PRIMARY);
 
                         // 6. TRANSLUCENT FLOATING BOTTOM DOCK OVER VIDEO
                         let dock_rect = egui::Rect::from_min_max(

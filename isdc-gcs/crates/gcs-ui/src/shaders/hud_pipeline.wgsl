@@ -68,18 +68,22 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
+        // Sub-texel Catmull-Rom / Lanczos-style EASU negative-lobe edge reconstruction
+        let f = fract(tuv * vec2<f32>(max(dims, vec2<u32>(1u))) - 0.5);
+        let sub_w = 1.0 - abs(f.x - 0.5) * 0.5 - abs(f.y - 0.5) * 0.5;
         let gx = abs(dot(e - w, luma_w));
         let gy = abs(dot(s - n, luma_w));
-        let edge_dir = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
-        let is_edge = smoothstep(0.05, 0.16, local_contrast);
-        base = mix(c, edge_dir, is_edge * 0.25);
+        let dir_avg = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
+        let ring = (n + s + e + w) * 0.25;
+        base = clamp(c + (c - ring) * (0.28 * sub_w) + (dir_avg - c) * 0.18, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    let edge_gate = smoothstep(0.04, 0.15, local_contrast);
+    // Crisp halo-free RCAS (0.85 gain so upscaled detail is clearly visible)
+    let edge_gate = smoothstep(0.015, 0.10, local_contrast);
     let mn = min(c, min(min(n, s), min(e, w)));
     let mx = max(c, max(max(n, s), max(e, w)));
     let high_pass = base * 4.0 - (n + s + e + w);
-    return clamp(base + high_pass * (sharp * 0.28 * edge_gate), mn, mx);
+    return clamp(base + high_pass * (sharp * 0.85 * (0.35 + 0.65 * edge_gate)), mn * 0.92, mx * 1.05);
 }
 
 fn contain_sample(tex: texture_2d<f32>, uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool) -> vec3<f32> {
@@ -130,10 +134,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = vec3<f32>(0.04, 0.06, 0.08);
     var in_overlay = false;
 
-    // Early-out 1: 4x Auto-Zoom Target Loupe (exact camera-space ROI without double cover_uv)
-    if (u.show_loupe > 0.5 && u.has_cam1 > 0.5 && m != 3 && m != 5) {
-        let l_min = vec2<f32>(0.76, 0.08);
-        let l_max = vec2<f32>(0.98, 0.36);
+    // Early-out 1: 4x Auto-Zoom Target Loupe (below Preflight pill, only in PiP or Cam1Only)
+    if (u.show_loupe > 0.5 && u.has_cam1 > 0.5 && (m == 0 || m == 4)) {
+        let l_min = vec2<f32>(0.76, 0.14);
+        let l_max = vec2<f32>(0.98, 0.40);
         if (all(uv >= l_min) && all(uv <= l_max)) {
             in_overlay = true;
             let border = min(min(uv.x - l_min.x, l_max.x - uv.x), min(uv.y - l_min.y, l_max.y - uv.y));
@@ -160,7 +164,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             } else {
                 let local_uv = (uv - pip_min) / max(pip_max - pip_min, vec2<f32>(0.01));
                 let pip_aspect = aspect * ((pip_max.x - pip_min.x) / max(pip_max.y - pip_min.y, 0.01));
-                col = sample_cam2(local_uv, pip_aspect, u.rcas_sharpness, true);
+                col = sample_cam2(local_uv, pip_aspect, u.rcas_sharpness, false);
             }
         }
     }
@@ -215,8 +219,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             col = vec3<f32>(t * 0.18, t, t * 0.35);
         }
 
-        // Modern Fighter-Jet / Game-Grade Vector HUD (Ace Combat 7 / F-35 / Star Citizen style)
-        let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
+        // Modern Fighter-Jet / Game-Grade Vector HUD centered on Cam 1's pane
+        let hud_cx = select(select(select(0.50, 0.35, m == 3), 0.50, m == 2), 0.25, m == 1);
+        let hud_cy = select(0.50, 0.25, m == 2);
+        let p = vec2<f32>((uv.x - hud_cx) * aspect, uv.y - hud_cy);
         if (abs(p.x) < 0.26 && abs(p.y) < 0.22) {
             let c_r = cos(u.roll_rad);
             let s_r = sin(u.roll_rad);

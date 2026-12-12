@@ -36,7 +36,7 @@ pub struct LiveFrame {
 
 pub struct PhoneBridgeState {
     pub latest_sensors: Mutex<Option<PhoneSensorPacket>>,
-    pub latest_frame: Mutex<Option<LiveFrame>>,
+    pub latest_frame: Mutex<Option<Arc<LiveFrame>>>,
     pub connected: Mutex<bool>,
 }
 
@@ -63,11 +63,11 @@ const PHONE_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
-  <button id="btn">START SMOOTH 540p30 STREAM</button>
-  <button id="hdBtn" style="margin-top:8px;background:#1a222e;color:#38bdf8;border:1px solid #222b38;padding:10px;font-size:14px;">MODE: 540p30 FAST (Tap for 720p20)</button>
+  <button id="btn">START 720p60 STREAM</button>
+  <button id="hdBtn" style="margin-top:8px;background:#1a222e;color:#38bdf8;border:1px solid #222b38;padding:10px;font-size:14px;">MODE: 720p60 FAST • Tap to cycle</button>
   <div id="stats">Status: Ready (USB/Wi-Fi)</div>
   <video id="vid" autoplay playsinline muted></video>
-  <canvas id="cvs" width="960" height="540" style="display:none"></canvas>
+  <canvas id="cvs" width="1280" height="720" style="display:none"></canvas>
 <script>
 const btn = document.getElementById('btn');
 const hdBtn = document.getElementById('hdBtn');
@@ -75,10 +75,15 @@ const stats = document.getElementById('stats');
 const vid = document.getElementById('vid');
 const cvs = document.getElementById('cvs');
 const ctx = cvs.getContext('2d', { alpha: false });
-let hdMode = false;
+const modes = [
+  { name: '720p60 FAST', maxW: 1280, minGap: 0, q: 0.80 },
+  { name: 'MAX NATIVE (1080p60)', maxW: 1920, minGap: 0, q: 0.84 },
+  { name: '540p30 ECO', maxW: 960, minGap: 33, q: 0.76 }
+];
+let modeIdx = 0;
 hdBtn.onclick = () => {
-  hdMode = !hdMode;
-  hdBtn.innerText = hdMode ? "MODE: 720p20 HD (Tap for 540p30)" : "MODE: 540p30 FAST (Tap for 720p20)";
+  modeIdx = (modeIdx + 1) % modes.length;
+  hdBtn.innerText = "MODE: " + modes[modeIdx].name + " • Tap to cycle";
 };
 let sensor = { roll_deg:0, pitch_deg:0, yaw_deg:0, ax:0, ay:0, az:9.8, lat:null, lon:null, alt_m:null, speed_mps:null, gps_fix:false, battery_pct:null, charging:null };
 
@@ -121,41 +126,43 @@ btn.onclick = async () => {
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
       audio: false
     });
     vid.srcObject = stream;
     let lastSend = 0;
     const sendVideoFrame = (now) => {
-      const minGap = hdMode ? 50 : 33; // 30 fps fast 540p or 20 fps 720p
-      if (ws.readyState === 1 && vid.readyState >= 2 && ws.bufferedAmount < 131072 && (now - lastSend) >= minGap) {
+      const m = modes[modeIdx];
+      if (ws.readyState === 1 && vid.readyState >= 2 && vid.videoWidth > 0 && ws.bufferedAmount < 524288 && (now - lastSend) >= m.minGap) {
         lastSend = now;
-        const tw = hdMode ? 1280 : 960;
-        const th = hdMode ? 720 : 540;
+        const vw = vid.videoWidth, vh = vid.videoHeight;
+        const scale = Math.min(1.0, m.maxW / vw);
+        const tw = Math.round(vw * scale);
+        const th = Math.round(vh * scale);
         if (cvs.width !== tw || cvs.height !== th) { cvs.width = tw; cvs.height = th; }
         ctx.drawImage(vid, 0, 0, tw, th);
         cvs.toBlob(blob => {
-          if (blob && ws.readyState === 1 && ws.bufferedAmount < 131072) {
+          if (blob && ws.readyState === 1 && ws.bufferedAmount < 524288) {
             blob.arrayBuffer().then(b => ws.send(b));
           }
           if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
-          else setTimeout(() => sendVideoFrame(performance.now()), minGap);
-        }, 'image/jpeg', hdMode ? 0.84 : 0.80);
+          else setTimeout(() => sendVideoFrame(performance.now()), m.minGap || 16);
+        }, 'image/jpeg', m.q);
       } else {
         if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
-        else setTimeout(() => sendVideoFrame(performance.now()), 33);
+        else setTimeout(() => sendVideoFrame(performance.now()), 16);
       }
     };
     if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(sendVideoFrame);
-    else setTimeout(() => sendVideoFrame(performance.now()), 50);
+    else setTimeout(() => sendVideoFrame(performance.now()), 16);
   } catch (err) { stats.innerText = "Cam err: " + err; }
 
   setInterval(() => {
-    if (ws.readyState === 1 && ws.bufferedAmount < 16384) {
+    if (ws.readyState === 1 && ws.bufferedAmount < 32768) {
       ws.send(JSON.stringify(sensor));
-      stats.innerText = `${hdMode ? '720p' : '480p'} | GPS:${sensor.gps_fix ? 'OK' : 'NO_FIX'} | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} | Bat:${sensor.battery_pct ?? '--'}%`;
+      stats.innerText = `${cvs.width}x${cvs.height} | GPS:${sensor.gps_fix ? 'OK' : 'NO_FIX'} | R:${sensor.roll_deg.toFixed(1)} P:${sensor.pitch_deg.toFixed(1)} | Bat:${sensor.battery_pct ?? '--'}%`;
     }
-  }, 66);
+  }, 50);
 };
 </script>
 </body>
@@ -204,11 +211,52 @@ fn handle_client(mut stream: TcpStream, state: Arc<PhoneBridgeState>) {
     let head = String::from_utf8_lossy(&peek_buf[..n]);
 
     if head.starts_with("GET /ws") {
+        let _ = stream.set_nodelay(true);
         let Ok(mut ws) = tungstenite::accept(stream) else { return };
         if let Ok(mut c) = state.connected.lock() {
             *c = true;
         }
-        let mut seq = 0u64;
+        // 2-thread pipeline: WS reader drains socket immediately & overwrites latest raw JPEG;
+        // decoder thread always decodes ONLY the newest frame, dropping stale queued JPEGs.
+        let latest_jpeg: Arc<(Mutex<Option<Vec<u8>>>, std::sync::Condvar, std::sync::atomic::AtomicBool)> =
+            Arc::new((Mutex::new(None), std::sync::Condvar::new(), std::sync::atomic::AtomicBool::new(true)));
+        let dec_slot = Arc::clone(&latest_jpeg);
+        let dec_state = Arc::clone(&state);
+        let dec_handle = thread::Builder::new()
+            .name("gcs-phone-jpeg-decode".to_string())
+            .spawn(move || {
+                let mut seq = 0u64;
+                let (mtx, cv, alive) = &*dec_slot;
+                while alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    let raw = {
+                        let Ok(mut g) = mtx.lock() else { break };
+                        while g.is_none() && alive.load(std::sync::atomic::Ordering::Relaxed) {
+                            g = match cv.wait_timeout(g, std::time::Duration::from_millis(100)) {
+                                Ok((guard, _)) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        g.take()
+                    };
+                    if let Some(bin) = raw {
+                        if let Ok(img) = image::load_from_memory(&bin) {
+                            let rgba = img.to_rgba8();
+                            let (width, height) = rgba.dimensions();
+                            seq += 1;
+                            if let Ok(mut f) = dec_state.latest_frame.lock() {
+                                *f = Some(Arc::new(LiveFrame {
+                                    width,
+                                    height,
+                                    rgba: rgba.into_raw(),
+                                    seq,
+                                }));
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
         while let Ok(msg) = ws.read() {
             match msg {
                 tungstenite::Message::Text(txt) => {
@@ -219,23 +267,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<PhoneBridgeState>) {
                     }
                 }
                 tungstenite::Message::Binary(bin) => {
-                    if let Ok(img) = image::load_from_memory(&bin) {
-                        let rgba = img.to_rgba8();
-                        let (width, height) = rgba.dimensions();
-                        seq += 1;
-                        if let Ok(mut f) = state.latest_frame.lock() {
-                            *f = Some(LiveFrame {
-                                width,
-                                height,
-                                rgba: rgba.into_raw(),
-                                seq,
-                            });
-                        }
+                    let (mtx, cv, _) = &*latest_jpeg;
+                    if let Ok(mut g) = mtx.lock() {
+                        *g = Some(bin.to_vec());
+                        cv.notify_one();
                     }
                 }
                 tungstenite::Message::Close(_) => break,
                 _ => {}
             }
+        }
+        latest_jpeg.2.store(false, std::sync::atomic::Ordering::Relaxed);
+        latest_jpeg.1.notify_all();
+        if let Some(h) = dec_handle {
+            let _ = h.join();
         }
         if let Ok(mut c) = state.connected.lock() {
             *c = false;

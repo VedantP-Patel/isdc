@@ -23,7 +23,7 @@ pub struct EdgeBox {
 }
 
 pub struct EdgeRpiLink {
-    pub latest_frame: Arc<Mutex<Option<LiveFrame>>>,
+    pub latest_frame: Arc<Mutex<Option<Arc<LiveFrame>>>>,
     pub latest_boxes: Arc<Mutex<Option<DetectionBoxSet>>>,
     pub last_peer: Arc<Mutex<Option<SocketAddr>>>,
     pub packets_rx: Arc<AtomicU64>,
@@ -91,12 +91,12 @@ impl EdgeRpiLink {
                                         let (w, h) = rgba.dimensions();
                                         seq += 1;
                                         if let Ok(mut fg) = f_ref.lock() {
-                                            *fg = Some(LiveFrame {
+                                            *fg = Some(Arc::new(LiveFrame {
                                                 width: w,
                                                 height: h,
                                                 rgba: rgba.into_raw(),
                                                 seq,
-                                            });
+                                            }));
                                         }
                                     }
                                 }

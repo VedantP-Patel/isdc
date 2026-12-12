@@ -20,6 +20,7 @@ use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge, L
 use gcs_vision::simulated_detections;
 use mimalloc::MiMalloc;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use triple_buffer::TripleBuffer;
@@ -119,6 +120,8 @@ fn main() -> eframe::Result<()> {
             multi_pos: MultiSourcePositions::default(),
             adsb_targets: Vec::new(),
             mp_param_meta: None,
+            cam1_fps: 0.0,
+            cam2_fps: 0.0,
         }
     };
 
@@ -141,7 +144,8 @@ fn main() -> eframe::Result<()> {
     };
     let mut edge_rpi = EdgeRpiLink::spawn(5600);
 
-    // Shared slots for decoupled async AI inference (never blocks 60fps video!)
+    // Shared slots for decoupled async AI inference (pauses automatically on non-HUD tabs)
+    let hud_active = Arc::new(AtomicBool::new(true));
     let ai_input_frame: Arc<Mutex<Option<(u8, Arc<LiveFrame>)>>> = Arc::new(Mutex::new(None));
     let ai_output_boxes: Arc<Mutex<DetectionBoxSet>> = Arc::new(Mutex::new(DetectionBoxSet {
         frame_id: 0,
@@ -152,6 +156,7 @@ fn main() -> eframe::Result<()> {
     if cli.phone_bridge {
         let ai_in = Arc::clone(&ai_input_frame);
         let ai_out = Arc::clone(&ai_output_boxes);
+        let ai_hud_on = Arc::clone(&hud_active);
         std::thread::Builder::new()
             .name("gcs-ai-detector".to_string())
             .spawn(move || {
@@ -165,14 +170,16 @@ fn main() -> eframe::Result<()> {
                 let mut smoother = TemporalBoxSmoother::new();
                 let mut last_seq = 0u64;
                 loop {
-                    let next_item = ai_in.lock().ok().and_then(|g| g.clone());
-                    if let Some((cam_id, frame)) = next_item {
-                        if frame.seq != last_seq {
-                            last_seq = frame.seq;
-                            let mut res = detector.detect(&frame, cam_id);
-                            res.boxes = smoother.smooth(res.boxes);
-                            if let Ok(mut out) = ai_out.lock() {
-                                *out = res;
+                    if ai_hud_on.load(Ordering::Relaxed) {
+                        let next_item = ai_in.lock().ok().and_then(|g| g.clone());
+                        if let Some((cam_id, frame)) = next_item {
+                            if frame.seq != last_seq {
+                                last_seq = frame.seq;
+                                let mut res = detector.detect(&frame, cam_id);
+                                res.boxes = smoother.smooth(res.boxes);
+                                if let Ok(mut out) = ai_out.lock() {
+                                    *out = res;
+                                }
                             }
                         }
                     }
@@ -223,6 +230,16 @@ fn main() -> eframe::Result<()> {
             let mut edge_mode_b = false;
             let start = Instant::now();
             let mut frame_id = 0u64;
+            let mut cached_mav_pkts = u64::MAX;
+            let mut cached_mav_stats = Vec::new();
+            let mut cached_telem_hist = Vec::new();
+            let mut c1_last_seq = 0u64;
+            let mut c2_last_seq = 0u64;
+            let mut c1_frames_win = 0u32;
+            let mut c2_frames_win = 0u32;
+            let mut cam_fps_tick = Instant::now();
+            let mut cam1_fps = 0.0f32;
+            let mut cam2_fps = 0.0f32;
             let mut last_beacon = Instant::now() - Duration::from_secs(1);
             let mut last_sys_poll = Instant::now() - Duration::from_secs(5);
             let mut sys_pwr = query_system_power();
@@ -343,12 +360,10 @@ fn main() -> eframe::Result<()> {
                 let phone_frame = phone_state
                     .as_ref()
                     .and_then(|ps| ps.latest_frame.lock().ok().and_then(|g| g.clone()))
-                    .or_else(|| edge_rpi.latest_frame.lock().ok().and_then(|g| g.clone()))
-                    .map(Arc::new);
+                    .or_else(|| edge_rpi.latest_frame.lock().ok().and_then(|g| g.clone()));
                 let laptop_frame = laptop_cam
                     .as_ref()
-                    .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()))
-                    .map(Arc::new);
+                    .and_then(|lc| lc.lock().ok().and_then(|g| g.clone()));
 
                 let (cam1_label, cam1_frame, cam2_label, cam2_frame) = match (swapped, phone_frame, laptop_frame) {
                     (false, Some(pf), Some(lf)) => ("PHONE NADIR".to_string(), Some(pf), "LAPTOP FPV".to_string(), Some(lf)),
@@ -361,9 +376,27 @@ fn main() -> eframe::Result<()> {
                 };
 
                 if let Some(ref f) = cam1_frame {
+                    if f.seq != c1_last_seq {
+                        c1_last_seq = f.seq;
+                        c1_frames_win += 1;
+                    }
                     if let Ok(mut slot) = ai_input_frame.lock() {
                         *slot = Some((0, Arc::clone(f)));
                     }
+                }
+                if let Some(ref f) = cam2_frame {
+                    if f.seq != c2_last_seq {
+                        c2_last_seq = f.seq;
+                        c2_frames_win += 1;
+                    }
+                }
+                let cam_dt = cam_fps_tick.elapsed().as_secs_f32();
+                if cam_dt >= 1.0 {
+                    cam1_fps = c1_frames_win as f32 / cam_dt;
+                    cam2_fps = c2_frames_win as f32 / cam_dt;
+                    c1_frames_win = 0;
+                    c2_frames_win = 0;
+                    cam_fps_tick = Instant::now();
                 }
 
                 let mut detections = if cli.phone_bridge {
@@ -389,9 +422,14 @@ fn main() -> eframe::Result<()> {
                 let assignments = compute_assignments(&nodes, local_node_id);
                 let lora = latest_lora.lock().map(|g| g.clone()).unwrap_or_default();
 
-                let mut mav_msg_stats: Vec<_> = mav_udp.msg_stats.values().cloned().collect();
-                mav_msg_stats.sort_by(|a, b| a.name.cmp(&b.name));
-                let telem_history: Vec<_> = mav_udp.history.iter().copied().collect();
+                if mav_udp.packets_rx != cached_mav_pkts {
+                    cached_mav_pkts = mav_udp.packets_rx;
+                    cached_mav_stats = mav_udp.msg_stats.values().cloned().collect();
+                    cached_mav_stats.sort_by(|a, b| a.name.cmp(&b.name));
+                    cached_telem_hist = mav_udp.history.iter().copied().collect();
+                }
+                let mav_msg_stats = cached_mav_stats.clone();
+                let telem_history = cached_telem_hist.clone();
 
                 buf_tx.write(HudSnapshot {
                     telemetry: telem,
@@ -427,6 +465,8 @@ fn main() -> eframe::Result<()> {
                     multi_pos: mav_udp.multi_pos.clone(),
                     adsb_targets: mav_udp.adsb_targets.clone(),
                     mp_param_meta: mp_meta_slot.lock().ok().and_then(|g| g.clone()),
+                    cam1_fps,
+                    cam2_fps,
                 });
                 frame_id += 1;
                 std::thread::sleep(Duration::from_millis(8));
@@ -450,6 +490,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ISDC 2027 Elastic Mesh GCS",
         native_options,
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, swap_tx, bench_tx)))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, swap_tx, bench_tx, hud_active)))),
     )
 }
