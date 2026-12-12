@@ -26,7 +26,7 @@ impl MapStyle {
 
     pub fn slug(self) -> &'static str {
         match self {
-            Self::DarkTactical => "dark",
+            Self::DarkTactical => "dark_v2",
             Self::Satellite => "sat",
             Self::OpenStreetMap => "osm",
         }
@@ -42,7 +42,9 @@ impl MapStyle {
 
     pub fn tile_url(self, z: u8, x: u32, y: u32) -> String {
         match self {
-            Self::DarkTactical => format!("https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"),
+            Self::DarkTactical => format!(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+            ),
             Self::Satellite => format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
             ),
@@ -423,6 +425,6 @@ mod tests {
         assert!(tiles.len() < 120);
 
         let p = tile_cache_path(Path::new("./isdc_map_cache"), tiles[0]);
-        assert!(p.to_string_lossy().contains("dark"));
+        assert!(p.to_string_lossy().contains("dark_v2"));
     }
 }

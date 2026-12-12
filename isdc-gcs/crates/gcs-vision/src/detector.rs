@@ -178,6 +178,7 @@ impl LiveDetector {
         let mut cell_luma = [0.0f32; GW * GH];
         let mut cell_sat = [0.0f32; GW * GH];
         let mut cell_edge = [0.0f32; GW * GH];
+        let mut cell_corner = [0.0f32; GW * GH];
         let mut cell_peak_grad = [0.0f32; GW * GH];
         let mut cell_var = [0.0f32; GW * GH];
 
@@ -194,6 +195,7 @@ impl LiveDetector {
                 let mut l2_acc = 0.0f32;
                 let mut s_acc = 0.0f32;
                 let mut e_acc = 0.0f32;
+                let mut c_acc = 0.0f32;
                 let mut max_grad = 0.0f32;
                 let mut cnt = 0.0f32;
                 for y in (y0..y1).step_by(2) {
@@ -216,7 +218,10 @@ impl LiveDetector {
                             + 0.587 * frame.rgba[off_u + 1] as f32
                             + 0.114 * frame.rgba[off_u + 2] as f32)
                             / 255.0;
-                        let grad = (l - l_left).abs() + (l - l_up).abs();
+                        let gx_val = (l - l_left).abs();
+                        let gy_val = (l - l_up).abs();
+                        let grad = gx_val + gy_val;
+                        let corner = gx_val.min(gy_val);
 
                         r_acc += r;
                         g_acc += g;
@@ -225,6 +230,7 @@ impl LiveDetector {
                         l2_acc += l * l;
                         s_acc += r.max(g).max(b) - r.min(g).min(b);
                         e_acc += grad;
+                        c_acc += corner;
                         if grad > max_grad {
                             max_grad = grad;
                         }
@@ -240,6 +246,7 @@ impl LiveDetector {
                 cell_luma[idx] = mean_l;
                 cell_sat[idx] = s_acc * inv;
                 cell_edge[idx] = e_acc * inv;
+                cell_corner[idx] = c_acc * inv;
                 cell_peak_grad[idx] = max_grad;
                 cell_var[idx] = ((l2_acc * inv) - mean_l * mean_l).max(0.0).sqrt();
             }
@@ -297,17 +304,18 @@ impl LiveDetector {
                 let d_edge = (cell_edge[idx] - bg_e).max(0.0);
                 let d_var = (cell_var[idx] - bg_v).max(0.0);
                 let peak_g = cell_peak_grad[idx];
+                let corner_2d = cell_corner[idx];
 
-                let sc = d_luma * 1.6 + d_chroma * 1.4 + d_edge * 3.8 + d_var * 3.2 + peak_g * 0.45;
+                // Weight 2D cornerness heavily so 1D wall/ceiling lines don't false-trigger
+                let sc = d_luma * 1.6 + d_chroma * 1.4 + d_edge * 2.5 + corner_2d * 8.0 + d_var * 3.0 + peak_g * 0.45;
                 score_grid[idx] = sc;
 
-                let is_camo = d_luma < 0.08 && (d_edge > 0.018 || d_var > 0.018 || d_chroma > 0.05);
+                let is_camo = d_luma < 0.08 && (corner_2d > 0.012 || d_var > 0.025 || d_chroma > 0.06);
                 camo_flag[idx] = is_camo;
 
-                let small_crisp = peak_g > 0.16 && (d_luma > 0.035 || d_chroma > 0.05 || d_var > 0.018);
-                if (sc > 0.23 && (cell_edge[idx] > 0.018 || cell_sat[idx] > 0.22 || d_var > 0.016 || d_chroma > 0.08))
-                    || small_crisp
-                {
+                let small_crisp = peak_g > 0.18 && (d_luma > 0.045 || d_chroma > 0.06 || corner_2d > 0.014);
+                let strong_2d = sc > 0.34 && (corner_2d > 0.008 || cell_sat[idx] > 0.25 || d_var > 0.026 || d_luma > 0.14);
+                if strong_2d || small_crisp {
                     active[idx] = true;
                 }
             }
