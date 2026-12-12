@@ -7,7 +7,10 @@ pub mod theme;
 
 use anim::{compute_drop_reticle_offset_m, SpringF32};
 use bytemuck::{Pod, Zeroable};
-use calibration_3d::{draw_3d_compass_sphere, draw_3d_quadcopter, AccelPose, CalSubTab, Calibration3DState, ACCEL_POSES};
+use calibration_3d::{
+    draw_3d_compass_sphere, draw_3d_quadcopter, draw_dual_stick_gimbals, draw_pid_step_response,
+    AccelPose, CalSubTab, Calibration3DState, ACCEL_POSES,
+};
 use eframe::egui;
 use gcs_autopilot::{solve_6axis_accel_offsets, MissionAssistantState, OperatingMode};
 use gcs_protocol::{
@@ -315,6 +318,17 @@ enum ActiveTab {
     Settings,
 }
 
+impl ActiveTab {
+    fn index(self) -> i32 {
+        match self {
+            Self::FlightHud => 0,
+            Self::MapAndMission => 1,
+            Self::BenchAndLogs => 2,
+            Self::Settings => 3,
+        }
+    }
+}
+
 pub struct GcsApp {
     rx: Output<HudSnapshot>,
     power_override_tx: std::sync::mpsc::Sender<PowerProfile>,
@@ -330,6 +344,7 @@ pub struct GcsApp {
     bat_spring: SpringF32,
     dock_pill_spring: SpringF32,
     tab_anim_spring: SpringF32,
+    tab_dir: f32,
     prev_tab: ActiveTab,
     cal_3d: Calibration3DState,
     mission: MissionAssistantState,
@@ -389,6 +404,7 @@ impl GcsApp {
             bat_spring: SpringF32::new(100.0),
             dock_pill_spring: SpringF32::new(0.0),
             tab_anim_spring: SpringF32::new(1.0),
+            tab_dir: 1.0,
             prev_tab: ActiveTab::FlightHud,
             cal_3d: Calibration3DState::default(),
             mission: MissionAssistantState::default(),
@@ -606,10 +622,15 @@ impl eframe::App for GcsApp {
 
         let reduced_motion = snap.local_power_profile == PowerProfile::Eco;
         if self.active_tab != self.prev_tab {
+            self.tab_dir = if self.active_tab.index() >= self.prev_tab.index() { 1.0 } else { -1.0 };
             self.tab_anim_spring = SpringF32::new(0.0);
             self.prev_tab = self.active_tab;
         }
-        let _tab_t = self.tab_anim_spring.step(1.0, dt, 18.0, reduced_motion);
+        let tab_t = self.tab_anim_spring.step(1.0, dt, 16.0, reduced_motion);
+        if tab_t < 0.995 && !reduced_motion {
+            ctx.request_repaint();
+        }
+        let slide_x = (1.0 - tab_t) * 64.0 * self.tab_dir;
         let target_tab_idx = match self.active_tab {
             ActiveTab::FlightHud => 0.0,
             ActiveTab::MapAndMission => 1.0,
@@ -676,8 +697,9 @@ impl eframe::App for GcsApp {
         match self.active_tab {
             ActiveTab::Settings => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(14.0))
+                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(egui::Margin { left: 14.0 + slide_x, right: 14.0 - slide_x, top: 14.0, bottom: 14.0 }))
                     .show(ctx, |ui| {
+                        ui.set_opacity(tab_t.clamp(0.15, 1.0));
                         bento_card().show(ui, |ui| {
                             ui.heading("Vision, Super-Resolution & Output Settings");
                             ui.add_space(8.0);
@@ -702,8 +724,9 @@ impl eframe::App for GcsApp {
             }
             ActiveTab::MapAndMission => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(14.0))
+                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(egui::Margin { left: 14.0 + slide_x, right: 14.0 - slide_x, top: 14.0, bottom: 14.0 }))
                     .show(ctx, |ui| {
+                        ui.set_opacity(tab_t.clamp(0.15, 1.0));
                         ui.columns(2, |cols| {
                             bento_card().show(&mut cols[0], |ui| {
                                 ui.horizontal(|ui| {
@@ -874,19 +897,35 @@ impl eframe::App for GcsApp {
                     });
             }
             ActiveTab::BenchAndLogs => {
+                if self.cal_3d.active_subtab != self.cal_3d.prev_subtab {
+                    self.cal_3d.subtab_anim = SpringF32::new(0.0);
+                    self.cal_3d.prev_subtab = self.cal_3d.active_subtab;
+                }
+                let sub_t = self.cal_3d.subtab_anim.step(1.0, dt, 18.0, reduced_motion);
+                let _sub_pill = self.cal_3d.subtab_pill_x.step(self.cal_3d.active_subtab.index() as f32, dt, 22.0, reduced_motion);
+
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(14.0))
+                    .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(egui::Margin { left: 14.0 + slide_x, right: 14.0 - slide_x, top: 14.0, bottom: 14.0 }))
                     .show(ctx, |ui| {
+                        ui.set_opacity(tab_t.clamp(0.15, 1.0));
                         ui.horizontal(|ui| {
-                            ui.heading("Mission Planner-Grade 3D Calibration & Bench Suite");
-                            ui.add_space(16.0);
-                            for sub in [CalSubTab::Accel6Axis, CalSubTab::Compass3D, CalSubTab::RadioAndEsc] {
+                            ui.heading("Mission Planner 3D Calibration & Bench Suite");
+                            ui.add_space(12.0);
+                            for sub in [
+                                CalSubTab::Accel6Axis,
+                                CalSubTab::Compass3D,
+                                CalSubTab::RadioCal,
+                                CalSubTab::EscCal,
+                                CalSubTab::FlightModes,
+                                CalSubTab::PidTune,
+                            ] {
                                 if ui.selectable_label(self.cal_3d.active_subtab == sub, sub.label()).clicked() {
                                     self.cal_3d.active_subtab = sub;
                                 }
                             }
                         });
                         ui.add_space(8.0);
+                        ui.set_opacity((tab_t * sub_t).clamp(0.2, 1.0));
 
                         match self.cal_3d.active_subtab {
                             CalSubTab::Accel6Axis => {
@@ -895,36 +934,39 @@ impl eframe::App for GcsApp {
                                         let pose: AccelPose = ACCEL_POSES[self.cal_3d.accel_step.min(5)];
                                         let target_r = if self.cal_3d.live_imu_mode { snap.telemetry.roll_rad } else { pose.roll_deg.to_radians() };
                                         let target_p = if self.cal_3d.live_imu_mode { snap.telemetry.pitch_rad } else { pose.pitch_deg.to_radians() };
-                                        let target_y = if self.cal_3d.live_imu_mode { snap.telemetry.yaw_rad } else { 0.45 + self.start_time.elapsed().as_secs_f32() * 0.25 };
-                                        let r3 = self.cal_3d.roll_spring.step(target_r, dt, 12.0, reduced_motion);
-                                        let p3 = self.cal_3d.pitch_spring.step(target_p, dt, 12.0, reduced_motion);
-                                        let y3 = self.cal_3d.yaw_spring.step(target_y, dt, 12.0, reduced_motion);
-                                        self.cal_3d.motor_spin_phase += dt * 10.0;
+                                        let target_y = if self.cal_3d.live_imu_mode { snap.telemetry.yaw_rad } else { 0.25 + self.start_time.elapsed().as_secs_f32() * 0.25 };
+                                        let r3 = self.cal_3d.roll_spring.step(target_r, dt, 10.0, reduced_motion);
+                                        let p3 = self.cal_3d.pitch_spring.step(target_p, dt, 10.0, reduced_motion);
+                                        let y3 = self.cal_3d.yaw_spring.step(target_y, dt, 10.0, reduced_motion);
+                                        self.cal_3d.motor_spin_phase += dt * 12.0;
 
                                         ui.horizontal(|ui| {
-                                            ui.strong("3D Attitude & 6-Axis Accel Pose");
+                                            ui.strong("Volumetric 3D Drone (Drag to Orbit)");
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.checkbox(&mut self.cal_3d.live_imu_mode, "Live IMU");
                                             });
                                         });
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 320.0), egui::Sense::hover());
+                                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 330.0), egui::Sense::drag());
+                                        if resp.dragged() {
+                                            let d = resp.drag_delta();
+                                            self.cal_3d.cam_yaw += d.x * 0.01;
+                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch + d.y * 0.01).clamp(-1.2, 1.35);
+                                        }
                                         let p = ui.painter_at(rect);
-                                        draw_3d_quadcopter(&p, rect, r3, p3, y3, self.cal_3d.motor_spin_phase);
+                                        draw_3d_quadcopter(&p, rect, r3, p3, y3, self.cal_3d.cam_pitch, self.cal_3d.cam_yaw, self.cal_3d.motor_spin_phase);
                                     });
                                     bento_card().show(&mut cols[1], |ui| {
-                                        ui.heading("6-Axis Accelerometer Calibration");
+                                        ui.heading("6-Axis Accelerometer & Level Calibration");
                                         ui.colored_label(theme::TEXT_MUTED, "Place vehicle in each pose and capture sample (Mission Planner workflow).");
                                         ui.add_space(8.0);
                                         for (i, pose) in ACCEL_POSES.iter().enumerate() {
                                             let done = self.cal_3d.accel_captured[i];
                                             let active = self.cal_3d.accel_step == i;
-                                            ui.horizontal(|ui| {
-                                                let col = if done { theme::SEMANTIC_SAFE } else if active { theme::ACCENT_LIME } else { theme::TEXT_MUTED };
-                                                if ui.selectable_label(active, egui::RichText::new(format!("{} {}", if done { "[OK]" } else { "[  ]" }, pose.name)).color(col)).clicked() {
-                                                    self.cal_3d.accel_step = i;
-                                                    self.cal_3d.live_imu_mode = false;
-                                                }
-                                            });
+                                            let col = if done { theme::SEMANTIC_SAFE } else if active { theme::ACCENT_LIME } else { theme::TEXT_MUTED };
+                                            if ui.selectable_label(active, egui::RichText::new(format!("{} {}", if done { "[OK]" } else { "[  ]" }, pose.name)).color(col)).clicked() {
+                                                self.cal_3d.accel_step = i;
+                                                self.cal_3d.live_imu_mode = false;
+                                            }
                                         }
                                         ui.add_space(10.0);
                                         ui.horizontal(|ui| {
@@ -932,6 +974,11 @@ impl eframe::App for GcsApp {
                                                 let s = self.cal_3d.accel_step.min(5);
                                                 self.cal_3d.accel_captured[s] = true;
                                                 self.cal_3d.accel_step = (s + 1) % 6;
+                                                self.cal_3d.live_imu_mode = false;
+                                            }
+                                            if ui.button("Calibrate Level").clicked() {
+                                                self.cal_3d.accel_step = 0;
+                                                self.cal_3d.accel_captured[0] = true;
                                                 self.cal_3d.live_imu_mode = false;
                                             }
                                             if ui.button("Reset").clicked() {
@@ -950,13 +997,13 @@ impl eframe::App for GcsApp {
                                 ui.columns(2, |cols| {
                                     bento_card().show(&mut cols[0], |ui| {
                                         ui.strong("3D Magnetometer Calibration Sphere (Drag to Orbit)");
-                                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 320.0), egui::Sense::drag());
+                                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 330.0), egui::Sense::drag());
                                         if resp.dragged() {
                                             let d = resp.drag_delta();
                                             self.cal_3d.compass_orbit_yaw += d.x * 0.01;
                                             self.cal_3d.compass_orbit_pitch = (self.cal_3d.compass_orbit_pitch + d.y * 0.01).clamp(-1.3, 1.3);
                                         } else {
-                                            self.cal_3d.compass_orbit_yaw += dt * 0.45;
+                                            self.cal_3d.compass_orbit_yaw += dt * 0.55;
                                         }
                                         if self.cal_3d.compass_running {
                                             self.cal_3d.compass_progress = (self.cal_3d.compass_progress + dt * 0.18).min(1.0);
@@ -987,39 +1034,122 @@ impl eframe::App for GcsApp {
                                     });
                                 });
                             }
-                            CalSubTab::RadioAndEsc => {
+                            CalSubTab::RadioCal => {
+                                if self.cal_3d.rc_cal_active {
+                                    for (i, &pwm) in snap.rc_channels.iter().enumerate() {
+                                        self.cal_3d.rc_min[i] = self.cal_3d.rc_min[i].min(pwm);
+                                        self.cal_3d.rc_max[i] = self.cal_3d.rc_max[i].max(pwm);
+                                    }
+                                }
                                 ui.columns(2, |cols| {
                                     bento_card().show(&mut cols[0], |ui| {
-                                        ui.heading("RC Radio Calibration & Live PWM (CH1–CH8)");
+                                        ui.horizontal(|ui| {
+                                            ui.heading("RC Radio Calibration (CH1–CH8)");
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.button(if self.cal_3d.rc_cal_active { "Done Capturing" } else { "Calibrate Radio" }).clicked() {
+                                                    self.cal_3d.rc_cal_active = !self.cal_3d.rc_cal_active;
+                                                    if self.cal_3d.rc_cal_active {
+                                                        self.cal_3d.rc_min = snap.rc_channels;
+                                                        self.cal_3d.rc_max = snap.rc_channels;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(6.0);
                                         for (i, &pwm) in snap.rc_channels.iter().enumerate() {
                                             let frac = ((pwm as f32 - 1000.0) / 1000.0).clamp(0.0, 1.0);
                                             ui.horizontal(|ui| {
-                                                ui.monospace(format!("CH{}: {pwm:4} us", i + 1));
-                                                ui.add(egui::ProgressBar::new(frac).desired_width(210.0));
+                                                ui.monospace(format!("CH{}: {pwm:4} [{:4}..{:4}]", i + 1, self.cal_3d.rc_min[i], self.cal_3d.rc_max[i]));
+                                                ui.add(egui::ProgressBar::new(frac).desired_width(170.0));
                                             });
-                                        }
-                                        ui.add_space(8.0);
-                                        let (w_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 90.0), egui::Sense::hover());
-                                        let p = ui.painter_at(w_rect);
-                                        p.rect_filled(w_rect, 8.0, theme::BG_CANVAS);
-                                        if self.agl_history.len() > 1 {
-                                            let n = (self.agl_history.len() - 1) as f32;
-                                            let pts: Vec<egui::Pos2> = self.agl_history.iter().enumerate().map(|(i, &v)| {
-                                                egui::pos2(w_rect.left() + (i as f32 / n) * w_rect.width(), w_rect.bottom() - (v / 30.0).clamp(0.0, 1.0) * w_rect.height())
-                                            }).collect();
-                                            p.add(egui::Shape::line(pts, egui::Stroke::new(1.8_f32, theme::SEMANTIC_SAFE)));
                                         }
                                     });
                                     bento_card().show(&mut cols[1], |ui| {
-                                        ui.heading("ESC Motor Spin Test (Bench Mode)");
-                                        let max_pct = self.cal_3d.motor_test_pct.iter().copied().fold(0.0f32, f32::max);
-                                        self.cal_3d.motor_spin_phase += dt * (2.0 + max_pct * 0.35);
+                                        ui.heading("Mode-2 Dual-Stick Gimbal Visualizer");
+                                        let (grect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 220.0), egui::Sense::hover());
+                                        let gp = ui.painter_at(grect);
+                                        draw_dual_stick_gimbals(&gp, grect, &snap.rc_channels);
+                                    });
+                                });
+                            }
+                            CalSubTab::EscCal => {
+                                ui.columns(2, |cols| {
+                                    bento_card().show(&mut cols[0], |ui| {
+                                        ui.heading("Guided All-at-Once ESC Calibration");
+                                        let esc_steps = [
+                                            "1. Props OFF • Disconnect LiPo • Set Throttle HIGH (2000 us)",
+                                            "2. Connect LiPo • Wait for musical rising ESC tones",
+                                            "3. Set Throttle LOW (1000 us) • Wait for confirmation beeps",
+                                            "4. Calibration Complete • Test M1–M4 spin order below",
+                                        ];
+                                        for (i, txt) in esc_steps.iter().enumerate() {
+                                            let active = self.cal_3d.esc_cal_step == i;
+                                            let col = if i < self.cal_3d.esc_cal_step { theme::SEMANTIC_SAFE } else if active { theme::ACCENT_LIME } else { theme::TEXT_MUTED };
+                                            ui.colored_label(col, *txt);
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Next ESC Step").clicked() {
+                                                self.cal_3d.esc_cal_step = (self.cal_3d.esc_cal_step + 1) % 4;
+                                            }
+                                            if ui.button("Stop All Motors").clicked() {
+                                                self.cal_3d.motor_test_pct = [0.0; 4];
+                                            }
+                                        });
+                                        ui.add_space(8.0);
                                         for m in 0..4 {
                                             ui.add(egui::Slider::new(&mut self.cal_3d.motor_test_pct[m], 0.0..=25.0).text(format!("Motor M{} (%)", m + 1)));
                                         }
-                                        let (mrect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 170.0), egui::Sense::hover());
+                                    });
+                                    bento_card().show(&mut cols[1], |ui| {
+                                        ui.strong("3D Quad-X Motor Spin Preview (Drag to Orbit)");
+                                        let max_pct = self.cal_3d.motor_test_pct.iter().copied().fold(0.0f32, f32::max);
+                                        self.cal_3d.motor_spin_phase += dt * (2.5 + max_pct * 0.45);
+                                        let (mrect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::drag());
+                                        if resp.dragged() {
+                                            let d = resp.drag_delta();
+                                            self.cal_3d.cam_yaw += d.x * 0.01;
+                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch + d.y * 0.01).clamp(-1.2, 1.35);
+                                        }
                                         let mp = ui.painter_at(mrect);
-                                        draw_3d_quadcopter(&mp, mrect, 0.45, 0.0, 0.35, self.cal_3d.motor_spin_phase);
+                                        draw_3d_quadcopter(&mp, mrect, 0.0, 0.0, self.start_time.elapsed().as_secs_f32() * 0.25, self.cal_3d.cam_pitch, self.cal_3d.cam_yaw, self.cal_3d.motor_spin_phase);
+                                    });
+                                });
+                            }
+                            CalSubTab::FlightModes => {
+                                bento_card().show(ui, |ui| {
+                                    ui.heading("6-Position Flight Modes (CH5) & Failsafe Interlock");
+                                    let ch5 = snap.rc_channels[4];
+                                    let active_slot = ((ch5.saturating_sub(1000)) / 167).min(5) as usize;
+                                    ui.monospace(format!("Current CH5 PWM: {ch5} us -> Active Slot: Flight Mode {}", active_slot + 1));
+                                    ui.add_space(8.0);
+                                    for (i, name) in self.cal_3d.mode_names.iter().enumerate() {
+                                        let col = if i == active_slot { theme::ACCENT_LIME } else { theme::TEXT_MUTED };
+                                        ui.colored_label(col, format!("Slot {} ({}..{} us): {}", i + 1, 1000 + i * 167, 1166 + i * 167, name));
+                                    }
+                                    ui.separator();
+                                    let lora_col = if snap.lora.link_healthy { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_CRIT };
+                                    ui.colored_label(lora_col, format!("IN865 LoRa Hardware Kill Interlock: {:?} (RSSI {} dBm)", snap.lora.state, snap.lora.rssi_dbm));
+                                });
+                            }
+                            CalSubTab::PidTune => {
+                                ui.columns(2, |cols| {
+                                    bento_card().show(&mut cols[0], |ui| {
+                                        ui.heading("PID Step-Response Simulator");
+                                        ui.add(egui::Slider::new(&mut self.cal_3d.pid_p, 0.04..=0.30).text("Rate P Gain"));
+                                        ui.add(egui::Slider::new(&mut self.cal_3d.pid_d, 0.005..=0.09).text("Rate D Gain"));
+                                        let (prect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 240.0), egui::Sense::hover());
+                                        let pp = ui.painter_at(prect);
+                                        draw_pid_step_response(&pp, prect, self.cal_3d.pid_p, self.cal_3d.pid_d, self.start_time.elapsed().as_secs_f32());
+                                    });
+                                    bento_card().show(&mut cols[1], |ui| {
+                                        ui.strong("3D Step-Impulse Attitude Preview");
+                                        let t = (self.start_time.elapsed().as_secs_f32() * 0.8).fract();
+                                        let step_roll = (t * std::f32::consts::TAU).sin() * 0.28;
+                                        self.cal_3d.motor_spin_phase += dt * 14.0;
+                                        let (mrect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 280.0), egui::Sense::hover());
+                                        let mp = ui.painter_at(mrect);
+                                        draw_3d_quadcopter(&mp, mrect, step_roll, 0.0, 0.3, self.cal_3d.cam_pitch, self.cal_3d.cam_yaw, self.cal_3d.motor_spin_phase);
                                     });
                                 });
                             }
