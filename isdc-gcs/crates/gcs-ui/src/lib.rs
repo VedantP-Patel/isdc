@@ -1079,8 +1079,8 @@ impl eframe::App for GcsApp {
                                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 320.0), egui::Sense::drag());
                                         if resp.dragged() {
                                             let d = resp.drag_delta();
-                                            self.cal_3d.cam_yaw += d.x * 0.01;
-                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch + d.y * 0.01).clamp(-1.2, 1.35);
+                                            self.cal_3d.cam_yaw -= d.x * 0.01;
+                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch - d.y * 0.01).clamp(-1.2, 1.35);
                                         }
                                         let p = ui.painter_at(rect);
                                         draw_3d_quadcopter(&p, rect, r3, p3, y3, self.cal_3d.cam_pitch, self.cal_3d.cam_yaw, self.cal_3d.motor_spin_phases);
@@ -1135,8 +1135,8 @@ impl eframe::App for GcsApp {
                                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 320.0), egui::Sense::drag());
                                         if resp.dragged() {
                                             let d = resp.drag_delta();
-                                            self.cal_3d.compass_orbit_yaw += d.x * 0.01;
-                                            self.cal_3d.compass_orbit_pitch = (self.cal_3d.compass_orbit_pitch + d.y * 0.01).clamp(-1.3, 1.3);
+                                            self.cal_3d.compass_orbit_yaw -= d.x * 0.01;
+                                            self.cal_3d.compass_orbit_pitch = (self.cal_3d.compass_orbit_pitch - d.y * 0.01).clamp(-1.3, 1.3);
                                         } else {
                                             self.cal_3d.compass_orbit_yaw += dt * 0.55;
                                         }
@@ -1247,8 +1247,8 @@ impl eframe::App for GcsApp {
                                         let (mrect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::drag());
                                         if resp.dragged() {
                                             let d = resp.drag_delta();
-                                            self.cal_3d.cam_yaw += d.x * 0.01;
-                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch + d.y * 0.01).clamp(-1.2, 1.35);
+                                            self.cal_3d.cam_yaw -= d.x * 0.01;
+                                            self.cal_3d.cam_pitch = (self.cal_3d.cam_pitch - d.y * 0.01).clamp(-1.2, 1.35);
                                         }
                                         let mp = ui.painter_at(mrect);
                                         draw_3d_quadcopter(&mp, mrect, 0.0, 0.0, self.start_time.elapsed().as_secs_f32() * 0.25, self.cal_3d.cam_pitch, self.cal_3d.cam_yaw, self.cal_3d.motor_spin_phases);
