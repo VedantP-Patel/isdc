@@ -162,19 +162,23 @@ impl LiveDetector {
         Some(kept)
     }
 
-    /// Fast (< 3 ms) 24x18 Local-Neighborhood Contrast + Color-Saturation + Edge region detector.
+    /// Fast (< 3 ms) 48x36 2D-Gradient + Hollow-Ring Background + RGB-Vector Camouflage & Small-Object Detector.
     fn multi_cue_region_detect(&self, frame: &LiveFrame, camera_id: u8) -> Vec<DetectionBox> {
-        const GW: usize = 24;
-        const GH: usize = 18;
+        const GW: usize = 48;
+        const GH: usize = 36;
         let w = frame.width as usize;
         let h = frame.height as usize;
         if w < GW * 4 || h < GH * 4 || frame.rgba.len() < w * h * 4 {
             return Vec::new();
         }
 
+        let mut cell_r = [0.0f32; GW * GH];
+        let mut cell_g = [0.0f32; GW * GH];
+        let mut cell_b = [0.0f32; GW * GH];
         let mut cell_luma = [0.0f32; GW * GH];
         let mut cell_sat = [0.0f32; GW * GH];
         let mut cell_edge = [0.0f32; GW * GH];
+        let mut cell_peak_grad = [0.0f32; GW * GH];
         let mut cell_var = [0.0f32; GW * GH];
 
         for gy in 0..GH {
@@ -183,59 +187,92 @@ impl LiveDetector {
             for gx in 0..GW {
                 let x0 = gx * w / GW;
                 let x1 = (gx + 1) * w / GW;
+                let mut r_acc = 0.0f32;
+                let mut g_acc = 0.0f32;
+                let mut b_acc = 0.0f32;
                 let mut l_acc = 0.0f32;
                 let mut l2_acc = 0.0f32;
                 let mut s_acc = 0.0f32;
                 let mut e_acc = 0.0f32;
-                let mut prev_l = 0.0f32;
+                let mut max_grad = 0.0f32;
                 let mut cnt = 0.0f32;
-                for y in (y0..y1).step_by(3) {
+                for y in (y0..y1).step_by(2) {
                     let row = y * w;
-                    for x in (x0..x1).step_by(3) {
+                    let row_up = y.saturating_sub(2) * w;
+                    for x in (x0..x1).step_by(2) {
                         let off = (row + x) * 4;
                         let r = frame.rgba[off] as f32 / 255.0;
                         let g = frame.rgba[off + 1] as f32 / 255.0;
                         let b = frame.rgba[off + 2] as f32 / 255.0;
                         let l = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                        let off_l = (row + x.saturating_sub(2)) * 4;
+                        let l_left = (0.299 * frame.rgba[off_l] as f32
+                            + 0.587 * frame.rgba[off_l + 1] as f32
+                            + 0.114 * frame.rgba[off_l + 2] as f32)
+                            / 255.0;
+                        let off_u = (row_up + x) * 4;
+                        let l_up = (0.299 * frame.rgba[off_u] as f32
+                            + 0.587 * frame.rgba[off_u + 1] as f32
+                            + 0.114 * frame.rgba[off_u + 2] as f32)
+                            / 255.0;
+                        let grad = (l - l_left).abs() + (l - l_up).abs();
+
+                        r_acc += r;
+                        g_acc += g;
+                        b_acc += b;
                         l_acc += l;
                         l2_acc += l * l;
                         s_acc += r.max(g).max(b) - r.min(g).min(b);
-                        if cnt > 0.0 {
-                            e_acc += (l - prev_l).abs();
+                        e_acc += grad;
+                        if grad > max_grad {
+                            max_grad = grad;
                         }
-                        prev_l = l;
                         cnt += 1.0;
                     }
                 }
                 let idx = gy * GW + gx;
-                let mean_l = l_acc / cnt.max(1.0);
+                let inv = 1.0 / cnt.max(1.0);
+                let mean_l = l_acc * inv;
+                cell_r[idx] = r_acc * inv;
+                cell_g[idx] = g_acc * inv;
+                cell_b[idx] = b_acc * inv;
                 cell_luma[idx] = mean_l;
-                cell_sat[idx] = s_acc / cnt.max(1.0);
-                cell_edge[idx] = e_acc / cnt.max(1.0);
-                cell_var[idx] = ((l2_acc / cnt.max(1.0)) - mean_l * mean_l).max(0.0).sqrt();
+                cell_sat[idx] = s_acc * inv;
+                cell_edge[idx] = e_acc * inv;
+                cell_peak_grad[idx] = max_grad;
+                cell_var[idx] = ((l2_acc * inv) - mean_l * mean_l).max(0.0).sqrt();
             }
         }
 
-        // Local 5x5 neighborhood contrast + edge/variance excess (detects same-color & camo objects!)
+        // Hollow 7x7 outer-ring background subtraction (excludes 3x3 core so small targets don't dilute bg)
         let mut active = [false; GW * GH];
         let mut score_grid = [0.0f32; GW * GH];
         let mut local_bg = [0.0f32; GW * GH];
+        let mut camo_flag = [false; GW * GH];
 
         for gy in 0..GH {
             for gx in 0..GW {
+                let mut sum_r = 0.0f32;
+                let mut sum_g = 0.0f32;
+                let mut sum_b = 0.0f32;
                 let mut sum_l = 0.0f32;
-                let mut sum_s = 0.0f32;
                 let mut sum_e = 0.0f32;
                 let mut sum_v = 0.0f32;
                 let mut n_cnt = 0.0f32;
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
+                for dy in -3isize..=3 {
+                    for dx in -3isize..=3 {
+                        if dx.abs() <= 1 && dy.abs() <= 1 {
+                            continue;
+                        }
                         let nx = gx as isize + dx;
                         let ny = gy as isize + dy;
                         if nx >= 0 && nx < GW as isize && ny >= 0 && ny < GH as isize {
                             let nidx = ny as usize * GW + nx as usize;
+                            sum_r += cell_r[nidx];
+                            sum_g += cell_g[nidx];
+                            sum_b += cell_b[nidx];
                             sum_l += cell_luma[nidx];
-                            sum_s += cell_sat[nidx];
                             sum_e += cell_edge[nidx];
                             sum_v += cell_var[nidx];
                             n_cnt += 1.0;
@@ -243,25 +280,40 @@ impl LiveDetector {
                     }
                 }
                 let idx = gy * GW + gx;
-                let bg_l = sum_l / n_cnt.max(1.0);
-                let bg_s = sum_s / n_cnt.max(1.0);
-                let bg_e = sum_e / n_cnt.max(1.0);
-                let bg_v = sum_v / n_cnt.max(1.0);
+                let inv = 1.0 / n_cnt.max(1.0);
+                let bg_r = sum_r * inv;
+                let bg_g = sum_g * inv;
+                let bg_b = sum_b * inv;
+                let bg_l = sum_l * inv;
+                let bg_e = sum_e * inv;
+                let bg_v = sum_v * inv;
                 local_bg[idx] = bg_l;
 
                 let d_luma = (cell_luma[idx] - bg_l).abs();
-                let d_sat = (cell_sat[idx] - bg_s).max(0.0);
+                let d_chroma = ((cell_r[idx] - bg_r).powi(2)
+                    + (cell_g[idx] - bg_g).powi(2)
+                    + (cell_b[idx] - bg_b).powi(2))
+                .sqrt();
                 let d_edge = (cell_edge[idx] - bg_e).max(0.0);
                 let d_var = (cell_var[idx] - bg_v).max(0.0);
-                let sc = d_luma * 1.5 + d_sat * 1.2 + d_edge * 4.5 + d_var * 3.5;
+                let peak_g = cell_peak_grad[idx];
+
+                let sc = d_luma * 1.6 + d_chroma * 1.4 + d_edge * 3.8 + d_var * 3.2 + peak_g * 0.45;
                 score_grid[idx] = sc;
-                // Fires on either color/luma contrast OR same-color structural edge/variance!
-                if sc > 0.24 && (cell_edge[idx] > 0.020 || cell_sat[idx] > 0.22 || d_var > 0.018) {
+
+                let is_camo = d_luma < 0.08 && (d_edge > 0.018 || d_var > 0.018 || d_chroma > 0.05);
+                camo_flag[idx] = is_camo;
+
+                let small_crisp = peak_g > 0.16 && (d_luma > 0.035 || d_chroma > 0.05 || d_var > 0.018);
+                if (sc > 0.23 && (cell_edge[idx] > 0.018 || cell_sat[idx] > 0.22 || d_var > 0.016 || d_chroma > 0.08))
+                    || small_crisp
+                {
                     active[idx] = true;
                 }
             }
         }
 
+        // 8-connected clustering so textured objects don't fragment into multiple boxes
         let mut visited = [false; GW * GH];
         let mut boxes = Vec::new();
         for sy in 0..GH {
@@ -275,39 +327,51 @@ impl LiveDetector {
                 let (mut min_x, mut max_x) = (sx, sx);
                 let (mut min_y, mut max_y) = (sy, sy);
                 let mut peak = 0.0f32;
+                let mut peak_grad = 0.0f32;
                 let mut luma_sum = 0.0f32;
                 let mut bg_sum = 0.0f32;
                 let mut sat_sum = 0.0f32;
+                let mut camo_votes = 0usize;
                 let mut cells = 0usize;
 
                 while let Some((cx, cy)) = stack.pop() {
                     let idx = cy * GW + cx;
                     peak = peak.max(score_grid[idx]);
+                    peak_grad = peak_grad.max(cell_peak_grad[idx]);
                     luma_sum += cell_luma[idx];
                     bg_sum += local_bg[idx];
                     sat_sum += cell_sat[idx];
+                    if camo_flag[idx] {
+                        camo_votes += 1;
+                    }
                     cells += 1;
                     min_x = min_x.min(cx);
                     max_x = max_x.max(cx);
                     min_y = min_y.min(cy);
                     max_y = max_y.max(cy);
 
-                    for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                        let nx = cx as isize + dx;
-                        let ny = cy as isize + dy;
-                        if nx >= 0 && nx < GW as isize && ny >= 0 && ny < GH as isize {
-                            let nidx = ny as usize * GW + nx as usize;
-                            if active[nidx] && !visited[nidx] {
-                                visited[nidx] = true;
-                                stack.push((nx as usize, ny as usize));
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            if nx >= 0 && nx < GW as isize && ny >= 0 && ny < GH as isize {
+                                let nidx = ny as usize * GW + nx as usize;
+                                if active[nidx] && !visited[nidx] {
+                                    visited[nidx] = true;
+                                    stack.push((nx as usize, ny as usize));
+                                }
                             }
                         }
                     }
                 }
 
-                if cells >= 4 && cells <= (GW * GH) / 3 {
-                    let pad_x = 0.015_f32;
-                    let pad_y = 0.015_f32;
+                let min_cells = if peak_grad > 0.18 { 1 } else { 2 };
+                if cells >= min_cells && cells <= (GW * GH) / 3 {
+                    let pad_x = 0.012_f32;
+                    let pad_y = 0.012_f32;
                     let bbox = [
                         (min_x as f32 / GW as f32 - pad_x).clamp(0.0, 1.0),
                         (min_y as f32 / GH as f32 - pad_y).clamp(0.0, 1.0),
@@ -317,8 +381,12 @@ impl LiveDetector {
                     let avg_l = luma_sum / cells as f32;
                     let avg_bg = bg_sum / cells as f32;
                     let avg_s = sat_sum / cells as f32;
-                    let label = if avg_s > 0.35 {
+                    let label = if cells <= 3 {
+                        "small_target"
+                    } else if avg_s > 0.35 {
                         "color_target"
+                    } else if camo_votes * 2 >= cells {
+                        "camo_object"
                     } else if (avg_l - avg_bg).abs() < 0.07 {
                         "textured_object"
                     } else if avg_l > avg_bg + 0.07 {
@@ -326,8 +394,7 @@ impl LiveDetector {
                     } else {
                         "dark_object"
                     };
-                    let conf = (0.52 + peak * 0.75).clamp(0.52, 0.96);
-                    // Merge if overlapping with an existing box
+                    let conf = (0.50 + peak * 0.55 + (cells as f32).sqrt() * 0.025).clamp(0.52, 0.95);
                     if let Some(existing) = boxes.iter_mut().find(|b: &&mut DetectionBox| iou(b.bbox_norm, bbox) > 0.15) {
                         existing.bbox_norm = [
                             existing.bbox_norm[0].min(bbox[0]),
@@ -350,10 +417,65 @@ impl LiveDetector {
         }
 
         boxes.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        boxes.truncate(5);
+        boxes.truncate(8);
         for (i, b) in boxes.iter_mut().enumerate() {
             b.id = (i + 1) as u32;
         }
         boxes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_small_wall_bulb_and_camo_patch() {
+        let w = 960u32;
+        let h = 540u32;
+        // Uniform off-white wall background
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 205;
+            px[1] = 208;
+            px[2] = 185;
+            px[3] = 255;
+        }
+
+        // 1) Small 20x20 bright white bulb on off-white wall at (620, 170)
+        for y in 170..190u32 {
+            for x in 620..640u32 {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = 252;
+                rgba[off + 1] = 252;
+                rgba[off + 2] = 248;
+            }
+        }
+
+        // 2) Same-average-luma camouflaged textured object at (220..300, 300..360)
+        for y in 300..360u32 {
+            for x in 220..300u32 {
+                let off = ((y * w + x) * 4) as usize;
+                let delta: i16 = if ((x + y) / 4) % 2 == 0 { 28 } else { -28 };
+                rgba[off] = (205 + delta).clamp(0, 255) as u8;
+                rgba[off + 1] = (208 + delta).clamp(0, 255) as u8;
+                rgba[off + 2] = (185 + delta).clamp(0, 255) as u8;
+            }
+        }
+
+        let frame = LiveFrame {
+            width: w,
+            height: h,
+            rgba,
+            seq: 1,
+        };
+        let det = LiveDetector::load(None);
+        let res = det.detect(&frame, 1);
+        assert!(res.boxes.len() >= 2, "expected small bulb + camo patch, got {:?}", res.boxes);
+        assert!(
+            res.boxes.iter().any(|b| b.bbox_norm[0] < 0.68 && b.bbox_norm[2] > 0.63 && b.bbox_norm[1] < 0.36 && b.bbox_norm[3] > 0.30),
+            "small bulb not detected: {:?}",
+            res.boxes
+        );
     }
 }
