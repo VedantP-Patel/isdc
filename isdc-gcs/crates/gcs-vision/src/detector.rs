@@ -313,8 +313,14 @@ impl LiveDetector {
                 let is_camo = d_luma < 0.08 && (corner_2d > 0.012 || d_var > 0.025 || d_chroma > 0.06);
                 camo_flag[idx] = is_camo;
 
-                let small_crisp = peak_g > 0.18 && (d_luma > 0.045 || d_chroma > 0.06 || corner_2d > 0.014);
-                let strong_2d = sc > 0.34 && (corner_2d > 0.008 || cell_sat[idx] > 0.25 || d_var > 0.026 || d_luma > 0.14);
+                let small_crisp = peak_g > 0.22
+                    && (d_luma > 0.065 || d_chroma > 0.08 || cell_var[idx] > 0.028)
+                    && corner_2d > 0.010;
+                let strong_2d = sc > 0.42
+                    && (cell_var[idx] > 0.032
+                        || d_luma > 0.16
+                        || cell_sat[idx] > 0.28
+                        || corner_2d > 0.022);
                 if strong_2d || small_crisp {
                     active[idx] = true;
                 }

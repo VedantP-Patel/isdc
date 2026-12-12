@@ -28,6 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\setup-laptop.ps1
 - **PowerShell:**
   ```powershell
   .\start-gcs.ps1 -Simulate                  # Offline Mars terrain + mock telemetry
+  .\start-gcs.ps1 -PhoneBridge               # USB Android phone camera/IMU + laptop webcam bridge
   .\start-gcs.ps1 -PowerProfile max          # Live flight (Competition Read-Only, uncapped FPS)
   .\start-gcs.ps1 -PowerProfile auto         # Adaptive AC/Battery/Battery-Saver scaling
   .\start-gcs.ps1 -BenchMode                 # Pit-stop calibration & param delta-flash
@@ -44,10 +45,14 @@ powershell -ExecutionPolicy Bypass -File .\setup-laptop.ps1
 
 ---
 
-## 3. Controls & Power Override (`F9`)
+## 3. Controls, HUD, Real Map & Power Override (`F9`)
 
 - **RC-First Flight:** You fly with your physical **Radio Controller (RC Transmitter)**. In `--competition-mode` (default), `isdc-gcs` has **0 Flight Controller write paths**. Flipping AUX switches (`Ch7`/`Ch8`) triggers Zone 1–3 bookmarks and the 30 cm drop reticle hands-free via passive `RC_CHANNELS` telemetry.
-- **`F9` Power Profile Toggle:** Cycles `COMP MAX` (full native Hz & AI even on battery for 20–30 min rounds) $\leftrightarrow$ `AUTO` (scales with AC/Battery Saver) $\leftrightarrow$ `ECO` (`30 Hz` pit-stop mode).
+- **Edge-to-Edge Tactical HUD & GTA-6 Real-Map Minimap:**
+  - Full-screen edge-to-edge video (`0 px` corners) with a translucent floating bottom dock (`HUD`, `MAP`, `LOG`, `CFG`), left `0..25 FT` vertical altitude ruler, top-right battery/LoRa ring, bottom-right speedometer arc, and a **bottom-left GTA-6 real-map minimap**.
+  - **Real Map & Offline Area Downloader (`MAP` tab):** Supports **Dark Tactical**, **Satellite**, and **Street (OSM)** slippy tiles. Switch between **ONLINE + CACHE** and **OFFLINE ONLY** anytime, or select a `250m–5km` radius (`Z15–19`) to pre-download into `./isdc_map_cache/` before heading to the field. Click the HUD minimap to cycle map style; scroll to zoom.
+  - **48×36 Small-Object & Camouflage Vision:** `gcs-vision` runs a `< 3 ms` 48×36 2D-corner + hollow-ring background + RGB-vector detector (with optional 8400-anchor ONNX YOLO) paired with WGSL noise-gated EASU+RCAS upscaling.
+- **Keyboard Shortcuts:** `Tab` = Cycle dual-camera layout (`PiP`, `Split H`, `Split V`, `70/30`, `C1`, `C2`), `X` = Swap cameras, `Z` = Toggle 4x Loupe, `R` = Toggle telemetry recording, `F9` = Power Profile (`COMP MAX` $\leftrightarrow$ `AUTO` $\leftrightarrow$ `ECO`). Drag PiP to move, scroll to resize, double-click to swap.
 
 ---
 

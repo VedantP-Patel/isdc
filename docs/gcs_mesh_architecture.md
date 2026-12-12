@@ -12,9 +12,9 @@ Every ground laptop runs the exact same self-contained native binary (`isdc-gcs.
 | **0. Protocol** | `crates/gcs-protocol` | 8-byte `bytemuck::Pod` `WireHeader`, capability beacons, telemetry, LoRa interlock frames. |
 | **1. Multipath Mesh** | `crates/gcs-mesh` | Per-NIC `socket2` multicast (`239.255.42.99:42099`) for APIPA `169.254.x.x` + Wi-Fi, $O(1)$ 256-slot sliding bitmask dedup. |
 | **2. Scheduler** | `crates/gcs-scheduler` | Win32 `GetSystemPowerStatus` probe, 3-way `PowerProfile`, deterministic 500 ms workload auction. |
-| **3. Vision & Post-Proc** | `crates/gcs-vision` | Dual-cam split priority (FPV zero-queue vs Nadir tiled AI + 4x loupe), wait-free `rtrb` recorder, Mars/Solar post-processing. |
+| **3. Vision & Post-Proc** | `crates/gcs-vision` | Dual-cam split priority (FPV zero-queue vs Nadir 48×36 2D-corner/camo AI + 4x loupe), USB Phone Bridge (`adb reverse tcp:8088`), wait-free `rtrb` recorder, Mars/Solar post-processing. |
 | **4. Edge RPi** | `edge-rpi/` | `/proc/device-tree/model` silicon probe (`v4l2h264enc` on RPi 4B vs NEON `x264enc` + FEC on RPi 5), Mode A/B RF switching. |
-| **5. UI, Autopilot, LoRa** | `gcs-ui`, `gcs-autopilot`, `gcs-lora-bridge`, `firmware/` | Adaptive 30–240 Hz WGPU/egui + WGSL RCAS/SDF HUD, spring animations, ArduPilot/PX4 normalization, IN865 SX1262 kill switch. |
+| **5. UI, Map, Autopilot, LoRa** | `gcs-ui`, `gcs-autopilot`, `gcs-lora-bridge`, `firmware/` | Edge-to-edge WGPU/egui HUD + WGSL EASU/RCAS, GTA-6 real-map minimap & offline area downloader (`./isdc_map_cache/`), ArduPilot/PX4 normalization, IN865 SX1262 kill switch. |
 
 ## 3. RC-First & ISDC 2027 Competition Safety
 - Primary flight control is via the **physical Radio Controller (RC Transmitter)**.

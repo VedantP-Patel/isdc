@@ -26,7 +26,7 @@ impl MapStyle {
 
     pub fn slug(self) -> &'static str {
         match self {
-            Self::DarkTactical => "dark_v2",
+            Self::DarkTactical => "dark_osm",
             Self::Satellite => "sat",
             Self::OpenStreetMap => "osm",
         }
@@ -42,13 +42,12 @@ impl MapStyle {
 
     pub fn tile_url(self, z: u8, x: u32, y: u32) -> String {
         match self {
-            Self::DarkTactical => format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
-            ),
+            Self::DarkTactical | Self::OpenStreetMap => {
+                format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+            }
             Self::Satellite => format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
             ),
-            Self::OpenStreetMap => format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
         }
     }
 }
@@ -295,11 +294,22 @@ fn decode_file_tile(path: &Path, key: TileKey) -> Option<DecodedTile> {
     let bytes = fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
+    let mut rgba = img.into_raw();
+    if key.style == MapStyle::DarkTactical {
+        // Convert bright street tiles into crisp GTA-6 dark-slate tactical tiles
+        for px in rgba.chunks_exact_mut(4) {
+            let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+            let inv = (255.0 - luma).clamp(0.0, 255.0);
+            px[0] = (14.0 + inv * 0.42).min(255.0) as u8;
+            px[1] = (18.0 + inv * 0.52).min(255.0) as u8;
+            px[2] = (26.0 + inv * 0.68).min(255.0) as u8;
+        }
+    }
     Some(DecodedTile {
         key,
         width: w as usize,
         height: h as usize,
-        rgba: img.into_raw(),
+        rgba,
     })
 }
 
@@ -425,6 +435,6 @@ mod tests {
         assert!(tiles.len() < 120);
 
         let p = tile_cache_path(Path::new("./isdc_map_cache"), tiles[0]);
-        assert!(p.to_string_lossy().contains("dark_v2"));
+        assert!(p.to_string_lossy().contains("dark_osm"));
     }
 }
