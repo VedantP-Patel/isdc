@@ -671,8 +671,20 @@ impl eframe::App for GcsApp {
             let _ = self.power_override_tx.send(next);
         }
 
-        let roll = self.roll_spring.step(snap.telemetry.roll_rad, dt, 22.0, reduced_motion);
-        let pitch = self.pitch_spring.step(snap.telemetry.pitch_rad, dt, 22.0, reduced_motion);
+        let wrap_target = |current: f32, target: f32| -> f32 {
+            let mut d = (target - current) % std::f32::consts::TAU;
+            if d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            }
+            if d < -std::f32::consts::PI {
+                d += std::f32::consts::TAU;
+            }
+            current + d
+        };
+        let roll_tgt = wrap_target(self.roll_spring.value, snap.telemetry.roll_rad);
+        let pitch_tgt = wrap_target(self.pitch_spring.value, snap.telemetry.pitch_rad);
+        let roll = self.roll_spring.step(roll_tgt, dt, 22.0, reduced_motion);
+        let pitch = self.pitch_spring.step(pitch_tgt, dt, 22.0, reduced_motion);
         let [dx_m, dy_m] = compute_drop_reticle_offset_m(
             snap.telemetry.agl_ft,
             snap.telemetry.vx_mps,
@@ -1366,10 +1378,14 @@ impl eframe::App for GcsApp {
                             path_pts.push(egui::pos2(x, base_y + wave));
                         }
                         p.add(egui::Shape::line(path_pts.clone(), egui::Stroke::new(3.0_f32, theme::ACCENT_LIME)));
-                        // Animated energy pulse gliding along AR flight path
+                        // Smoothly interpolated energy pulse gliding along AR flight path (zero stepping/pop)
                         let pulse_t = (self.start_time.elapsed().as_secs_f32() * 0.45).fract();
-                        let pulse_idx = ((pulse_t * 27.0) as usize).min(27);
-                        p.circle_filled(path_pts[pulse_idx], 4.5, egui::Color32::WHITE);
+                        let pulse_f = pulse_t * 27.0;
+                        let i0 = (pulse_f.floor() as usize).min(26);
+                        let frac = pulse_f - i0 as f32;
+                        let pulse_pos = path_pts[i0].lerp(path_pts[i0 + 1], frac);
+                        let pulse_alpha = ((pulse_t / 0.12).min((1.0 - pulse_t) / 0.12).clamp(0.0, 1.0) * 255.0) as u8;
+                        p.circle_filled(pulse_pos, 4.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, pulse_alpha));
                         for (pin_pos, lbl) in [(p0, "P1"), (p1, "Z1")] {
                             p.circle_filled(pin_pos, 5.0, theme::BG_DOCK);
                             p.circle_stroke(pin_pos, 5.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));

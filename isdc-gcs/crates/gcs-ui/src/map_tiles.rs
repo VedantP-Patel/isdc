@@ -432,10 +432,15 @@ pub fn draw_slippy_map_ex(
                     let mut mesh = egui::Mesh::with_texture(tex.id());
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx0, ly0), uv: egui::pos2(0.0, 0.0), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx1, ly0), uv: egui::pos2(1.0, 0.0), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx1, ly1), uv: egui::pos2(1.0, 1.0), color: egui::Color32::WHITE });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx0, ly1), uv: egui::pos2(0.0, 1.0), color: egui::Color32::WHITE });
+                    // 0.5px overlap + 0.5-texel UV inset eliminates 1px hairline seams between rotated tiles
+                    let ox0 = lx0 - 0.5;
+                    let oy0 = ly0 - 0.5;
+                    let ox1 = lx1 + 0.5;
+                    let oy1 = ly1 + 0.5;
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy0), uv: egui::pos2(0.002, 0.002), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy0), uv: egui::pos2(0.998, 0.002), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox1, oy1), uv: egui::pos2(0.998, 0.998), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(ox0, oy1), uv: egui::pos2(0.002, 0.998), color: egui::Color32::WHITE });
                     mp.add(egui::Shape::mesh(mesh));
                     any_drawn = true;
                 }

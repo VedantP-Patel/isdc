@@ -441,6 +441,11 @@ pub fn draw_pid_step_response(p: &egui::Painter, rect: egui::Rect, pid_p: f32, p
         pts.push(egui::pos2(x, y));
     }
     p.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.4_f32, theme::ACCENT_LIME)));
-    let scan_idx = ((time_sec * 0.8).fract() * 80.0) as usize;
-    p.circle_filled(pts[scan_idx.min(80)], 4.0, egui::Color32::WHITE);
+    let scan_t = (time_sec * 0.8).fract();
+    let scan_f = scan_t * 80.0;
+    let i0 = (scan_f.floor() as usize).min(79);
+    let frac = scan_f - i0 as f32;
+    let scan_pos = pts[i0].lerp(pts[i0 + 1], frac);
+    let edge_fade = (scan_t / 0.1).min((1.0 - scan_t) / 0.1).clamp(0.0, 1.0);
+    p.circle_filled(scan_pos, 4.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (edge_fade * 255.0) as u8));
 }

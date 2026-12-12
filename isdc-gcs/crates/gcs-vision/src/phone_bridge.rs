@@ -93,9 +93,11 @@ btn.onclick = async () => {
     try { await DeviceOrientationEvent.requestPermission(); } catch(e){}
   }
   window.addEventListener('deviceorientation', e => {
-    sensor.yaw_deg = e.alpha || 0;
-    sensor.pitch_deg = e.beta || 0;
-    sensor.roll_deg = e.gamma || 0;
+    const a = e.alpha || 0, b = e.beta || 0, g = e.gamma || 0;
+    let dy = ((a - sensor.yaw_deg + 540) % 360) - 180;
+    sensor.yaw_deg = (sensor.yaw_deg + dy * 0.35 + 360) % 360;
+    sensor.pitch_deg = sensor.pitch_deg * 0.65 + b * 0.35;
+    sensor.roll_deg = sensor.roll_deg * 0.65 + g * 0.35;
   });
   window.addEventListener('devicemotion', e => {
     const a = e.accelerationIncludingGravity || e.acceleration;
