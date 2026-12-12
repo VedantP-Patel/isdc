@@ -439,9 +439,94 @@ impl LiveDetector {
     }
 }
 
+/// Temporal IoU smoother that eliminates frame-to-frame bounding box & 4x Loupe flicker.
+#[derive(Default)]
+pub struct TemporalBoxSmoother {
+    tracks: Vec<(DetectionBox, u8)>,
+}
+
+impl TemporalBoxSmoother {
+    pub fn new() -> Self {
+        Self { tracks: Vec::new() }
+    }
+
+    pub fn smooth(&mut self, curr: Vec<DetectionBox>) -> Vec<DetectionBox> {
+        let mut used_prev = vec![false; self.tracks.len()];
+        let mut next_tracks: Vec<(DetectionBox, u8)> = Vec::new();
+
+        for mut c in curr {
+            let mut best_idx = None;
+            let mut best_iou = 0.18_f32;
+            for (idx, (prev, _)) in self.tracks.iter().enumerate() {
+                if used_prev[idx] || prev.camera_id != c.camera_id {
+                    continue;
+                }
+                let ov = iou(prev.bbox_norm, c.bbox_norm);
+                if ov > best_iou {
+                    best_iou = ov;
+                    best_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = best_idx {
+                used_prev[idx] = true;
+                let prev = &self.tracks[idx].0;
+                for k in 0..4 {
+                    c.bbox_norm[k] = 0.65 * prev.bbox_norm[k] + 0.35 * c.bbox_norm[k];
+                }
+                c.confidence = (0.65 * prev.confidence + 0.35 * c.confidence).clamp(0.50, 0.99);
+            }
+            next_tracks.push((c, 3));
+        }
+
+        // Hysteresis hold: keep unmatched boxes for up to 3 frames so brief 1-frame dropouts don't flicker
+        for (idx, (mut prev, ttl)) in self.tracks.drain(..).enumerate() {
+            if !used_prev[idx] && ttl > 1 {
+                prev.confidence = (prev.confidence * 0.92).max(0.50);
+                next_tracks.push((prev, ttl - 1));
+            }
+        }
+
+        next_tracks.sort_by(|a, b| b.0.confidence.total_cmp(&a.0.confidence));
+        next_tracks.truncate(8);
+        for (i, (b, _)) in next_tracks.iter_mut().enumerate() {
+            b.id = (i + 1) as u32;
+        }
+        self.tracks = next_tracks;
+        self.tracks.iter().map(|(b, _)| b.clone()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_smoother_blends_and_holds_hysteresis() {
+        let mut sm = TemporalBoxSmoother::new();
+        let b1 = DetectionBox {
+            id: 1,
+            camera_id: 0,
+            label: "small_target".into(),
+            confidence: 0.80,
+            bbox_norm: [0.20, 0.20, 0.30, 0.30],
+        };
+        let r1 = sm.smooth(vec![b1]);
+        assert_eq!(r1.len(), 1);
+
+        let b2 = DetectionBox {
+            id: 1,
+            camera_id: 0,
+            label: "small_target".into(),
+            confidence: 0.90,
+            bbox_norm: [0.24, 0.24, 0.34, 0.34],
+        };
+        let r2 = sm.smooth(vec![b2]);
+        assert!((r2[0].bbox_norm[0] - 0.214).abs() < 1e-3);
+
+        // 1-frame dropout should be held by hysteresis
+        let r3 = sm.smooth(vec![]);
+        assert_eq!(r3.len(), 1);
+    }
 
     #[test]
     fn detects_small_wall_bulb_and_camo_patch() {

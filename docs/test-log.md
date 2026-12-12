@@ -50,3 +50,11 @@ python scripts/run_full_simulation.py
 python scripts/benchmark_baselines.py
 python scripts/benchmark_proxy_flight.py
 ```
+
+---
+
+## 4. Rust `isdc-gcs` Workspace Test Run (12 December 2026)
+
+- **Command:** `cd isdc-gcs; cargo test --workspace --offline`
+- **Result:** **22 passed, 0 failed** (`gcs-autopilot`: 5, `gcs-lora-bridge`: 1, `gcs-mesh`: 2, `gcs-protocol`: 2, `gcs-scheduler`: 3, `gcs-ui`: 4, `gcs-vision`: 5)
+- **Release Binary:** `cargo build --release --offline --bin isdc-gcs` (`Finished release profile [optimized]`)

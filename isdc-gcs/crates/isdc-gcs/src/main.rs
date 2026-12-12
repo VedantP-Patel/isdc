@@ -2,16 +2,19 @@
 
 use clap::{Parser, ValueEnum};
 use eframe::egui;
-use gcs_autopilot::{MavlinkUdpReader, OperatingMode};
+use gcs_autopilot::{
+    load_installed_mp_metadata, MavlinkUdpReader, MultiSourcePositions, OperatingMode, ParamMetaItem,
+    WindState,
+};
 use gcs_mesh::MeshTransport;
 use gcs_protocol::{
     stream_id, DetectionBoxSet, GpuTier, LoraInterlockFrame, MeshMessage, NodeCapabilityBeacon,
     NormalizedTelemetry, PowerProfile, MESH_PORT,
 };
 use gcs_scheduler::{compute_assignments, query_display_refresh_hz, query_system_power};
-use gcs_ui::{GcsApp, HudSnapshot};
+use gcs_ui::{BenchCommand, GcsApp, HudSnapshot};
 use gcs_vision::camera::spawn_laptop_webcam;
-use gcs_vision::detector::LiveDetector;
+use gcs_vision::detector::{LiveDetector, TemporalBoxSmoother};
 use gcs_vision::edge_rx::EdgeRpiLink;
 use gcs_vision::phone_bridge::{setup_adb_reverse_and_open, spawn_phone_bridge, LiveFrame};
 use gcs_vision::simulated_detections;
@@ -98,12 +101,31 @@ fn main() -> eframe::Result<()> {
             cam2_frame: None,
             rc_channels: [1500; 8],
             mavlink_packets: 0,
+            fc_params: std::collections::HashMap::new(),
+            fc_statustext: None,
+            servo_outputs: [1500; 8],
+            vibe_xyz: [0.0; 3],
+            vibe_clipping: [0; 3],
+            ekf_pos_var: 0.0,
+            ekf_vel_var: 0.0,
+            ekf_compass_var: 0.0,
+            mav_msg_stats: Vec::new(),
+            telem_history: Vec::new(),
+            edge_mode_b: false,
+            wind: WindState::default(),
+            r_int_ohm: 0.025,
+            link_latency_ms: 0.0,
+            rangefinder_m: 0.0,
+            multi_pos: MultiSourcePositions::default(),
+            adsb_targets: Vec::new(),
+            mp_param_meta: None,
         }
     };
 
     let (mut buf_tx, buf_rx) = TripleBuffer::new(&initial_snapshot).split();
     let (pwr_tx, pwr_rx) = std::sync::mpsc::channel::<PowerProfile>();
     let (swap_tx, swap_rx) = std::sync::mpsc::channel::<bool>();
+    let (bench_tx, bench_rx) = std::sync::mpsc::channel::<BenchCommand>();
 
     let phone_state = if cli.phone_bridge {
         let st = spawn_phone_bridge(8088);
@@ -117,7 +139,7 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
-    let edge_rpi = EdgeRpiLink::spawn(5600);
+    let mut edge_rpi = EdgeRpiLink::spawn(5600);
 
     // Shared slots for decoupled async AI inference (never blocks 60fps video!)
     let ai_input_frame: Arc<Mutex<Option<(u8, Arc<LiveFrame>)>>> = Arc::new(Mutex::new(None));
@@ -140,13 +162,15 @@ fn main() -> eframe::Result<()> {
                 .into_iter()
                 .find(|p| p.exists());
                 let detector = LiveDetector::load(onnx_path);
+                let mut smoother = TemporalBoxSmoother::new();
                 let mut last_seq = 0u64;
-            loop {
+                loop {
                     let next_item = ai_in.lock().ok().and_then(|g| g.clone());
                     if let Some((cam_id, frame)) = next_item {
                         if frame.seq != last_seq {
                             last_seq = frame.seq;
-                            let res = detector.detect(&frame, cam_id);
+                            let mut res = detector.detect(&frame, cam_id);
+                            res.boxes = smoother.smooth(res.boxes);
                             if let Ok(mut out) = ai_out.lock() {
                                 *out = res;
                             }
@@ -161,6 +185,19 @@ fn main() -> eframe::Result<()> {
 
     // Dedicated 0.5 Hz LoRa USB COM poller (never block or spam Windows PnP on the video loop!)
     let latest_lora = Arc::new(Mutex::new(LoraInterlockFrame::default()));
+    let mp_meta_slot: Arc<Mutex<Option<Arc<Vec<ParamMetaItem>>>>> = Arc::new(Mutex::new(None));
+    {
+        let meta_slot = Arc::clone(&mp_meta_slot);
+        std::thread::Builder::new()
+            .name("gcs-mp-xml-loader".to_string())
+            .spawn(move || {
+                let items = Arc::new(load_installed_mp_metadata());
+                if let Ok(mut g) = meta_slot.lock() {
+                    *g = Some(items);
+                }
+            })
+            .ok();
+    }
     {
         let lora_slot = Arc::clone(&latest_lora);
         std::thread::Builder::new()
@@ -183,6 +220,7 @@ fn main() -> eframe::Result<()> {
             let mut mav_udp = MavlinkUdpReader::bind(14550);
             let mut power_profile = initial_power;
             let mut swapped = false;
+            let mut edge_mode_b = false;
             let start = Instant::now();
             let mut frame_id = 0u64;
             let mut last_beacon = Instant::now() - Duration::from_secs(1);
@@ -197,6 +235,36 @@ fn main() -> eframe::Result<()> {
                 }
                 while let Ok(s) = swap_rx.try_recv() {
                     swapped = s;
+                }
+                while let Ok(cmd) = bench_rx.try_recv() {
+                    let lora = latest_lora.lock().map(|g| g.clone()).unwrap_or_default();
+                    match cmd {
+                        BenchCommand::RequestParams => {
+                            let _ = mav_udp.send_param_request_list(mode);
+                        }
+                        BenchCommand::SetParam(name, val) => {
+                            let _ = mav_udp.send_param_set(mode, &name, val);
+                        }
+                        BenchCommand::PreflightCal { gyro, mag, accel, radio } => {
+                            let _ = mav_udp.send_preflight_cal(mode, gyro, mag, accel, radio);
+                        }
+                        BenchCommand::MotorTest { motor_1based, throttle_pct, duration_s } => {
+                            let _ = mav_udp.send_motor_test(mode, &lora, motor_1based, throttle_pct, duration_s);
+                        }
+                        BenchCommand::SetServo { servo_1based, pwm_us } => {
+                            let _ = mav_udp.send_servo_set(mode, servo_1based, pwm_us);
+                        }
+                        BenchCommand::SetEdgeModeB(b) => {
+                            edge_mode_b = b;
+                            edge_rpi.set_rf_mode(b);
+                        }
+                        BenchCommand::UploadMission(wps) => {
+                            let _ = mav_udp.send_mission_upload(mode, &wps);
+                        }
+                        BenchCommand::RebootFc => {
+                            let _ = mav_udp.send_reboot_fc(mode);
+                        }
+                    }
                 }
                 if last_sys_poll.elapsed() >= Duration::from_secs(2) {
                     last_sys_poll = Instant::now();
@@ -298,7 +366,7 @@ fn main() -> eframe::Result<()> {
                     }
                 }
 
-                let detections = if cli.phone_bridge {
+                let mut detections = if cli.phone_bridge {
                     ai_output_boxes.lock().map(|g| g.clone()).unwrap_or_else(|_| DetectionBoxSet {
                         frame_id,
                         inference_ms: 0.0,
@@ -307,10 +375,23 @@ fn main() -> eframe::Result<()> {
                 } else {
                     simulated_detections(frame_id, t)
                 };
+                if edge_mode_b || detections.boxes.is_empty() {
+                    if let Ok(eb_guard) = edge_rpi.latest_boxes.lock() {
+                        if let Some(ref eb) = *eb_guard {
+                            if !eb.boxes.is_empty() {
+                                detections = eb.clone();
+                            }
+                        }
+                    }
+                }
 
                 let nodes = vec![local_node];
                 let assignments = compute_assignments(&nodes, local_node_id);
                 let lora = latest_lora.lock().map(|g| g.clone()).unwrap_or_default();
+
+                let mut mav_msg_stats: Vec<_> = mav_udp.msg_stats.values().cloned().collect();
+                mav_msg_stats.sort_by(|a, b| a.name.cmp(&b.name));
+                let telem_history: Vec<_> = mav_udp.history.iter().copied().collect();
 
                 buf_tx.write(HudSnapshot {
                     telemetry: telem,
@@ -328,6 +409,24 @@ fn main() -> eframe::Result<()> {
                     cam2_frame,
                     rc_channels: mav_udp.rc_channels,
                     mavlink_packets: mav_udp.packets_rx,
+                    fc_params: mav_udp.params.clone(),
+                    fc_statustext: mav_udp.last_statustext.clone(),
+                    servo_outputs: mav_udp.servo_outputs,
+                    vibe_xyz: mav_udp.vibe_xyz,
+                    vibe_clipping: mav_udp.vibe_clipping,
+                    ekf_pos_var: mav_udp.ekf_pos_var,
+                    ekf_vel_var: mav_udp.ekf_vel_var,
+                    ekf_compass_var: mav_udp.ekf_compass_var,
+                    mav_msg_stats,
+                    telem_history,
+                    edge_mode_b,
+                    wind: mav_udp.wind,
+                    r_int_ohm: mav_udp.r_int_ohm,
+                    link_latency_ms: mav_udp.link_latency_ms,
+                    rangefinder_m: mav_udp.rangefinder_m,
+                    multi_pos: mav_udp.multi_pos.clone(),
+                    adsb_targets: mav_udp.adsb_targets.clone(),
+                    mp_param_meta: mp_meta_slot.lock().ok().and_then(|g| g.clone()),
                 });
                 frame_id += 1;
                 std::thread::sleep(Duration::from_millis(8));
@@ -351,6 +450,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ISDC 2027 Elastic Mesh GCS",
         native_options,
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, swap_tx)))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(cc, buf_rx, pwr_tx, swap_tx, bench_tx)))),
     )
 }

@@ -49,10 +49,18 @@ powershell -ExecutionPolicy Bypass -File .\setup-laptop.ps1
 
 - **RC-First Flight:** You fly with your physical **Radio Controller (RC Transmitter)**. In `--competition-mode` (default), `isdc-gcs` has **0 Flight Controller write paths**. Flipping AUX switches (`Ch7`/`Ch8`) triggers Zone 1–3 bookmarks and the 30 cm drop reticle hands-free via passive `RC_CHANNELS` telemetry.
 - **Edge-to-Edge Tactical HUD & GTA-6 Real-Map Minimap:**
-  - Full-screen edge-to-edge video (`0 px` corners) with a translucent floating bottom dock (`HUD`, `MAP`, `LOG`, `CFG`), left `0..25 FT` vertical altitude ruler, top-right battery/LoRa ring, bottom-right speedometer arc, and a **bottom-left GTA-6 real-map minimap**.
-  - **Real Map & Offline Area Downloader (`MAP` tab):** Supports **Dark Tactical**, **Satellite**, and **Street (OSM)** slippy tiles. Switch between **ONLINE + CACHE** and **OFFLINE ONLY** anytime, or select a `250m–5km` radius (`Z15–19`) to pre-download into `./isdc_map_cache/` before heading to the field. Click the HUD minimap to cycle map style; scroll to zoom.
-  - **48×36 Small-Object & Camouflage Vision:** `gcs-vision` runs a `< 3 ms` 48×36 2D-corner + hollow-ring background + RGB-vector detector (with optional 8400-anchor ONNX YOLO) paired with WGSL noise-gated EASU+RCAS upscaling.
-- **Keyboard Shortcuts:** `Tab` = Cycle dual-camera layout (`PiP`, `Split H`, `Split V`, `70/30`, `C1`, `C2`), `X` = Swap cameras, `Z` = Toggle 4x Loupe, `R` = Toggle telemetry recording, `F9` = Power Profile (`COMP MAX` $\leftrightarrow$ `AUTO` $\leftrightarrow$ `ECO`). Drag PiP to move, scroll to resize, double-click to swap.
+  - Full-screen edge-to-edge video (`0 px` corners) with a translucent floating bottom dock (`HUD`, `MAP`, `LOG`, `CFG`), left `0..25 FT` vertical altitude ruler, top-right battery/LoRa ring + expandable **Preflight Checklist**, bottom-right speedometer arc + **Wind Vector** + **Sag-Compensated Hover Timer (`R_int`)**, and a **bottom-left GTA-6 real-map minimap** (with `N`/`HDG` North/Nose lock and speed-adaptive zoom).
+  - **Aspect-Preserved Dual-Camera Layouts & GPU Vision LUTs:** `contain_sample` WGSL shader preserves native aspect ratio with zero stretching across all 6 layouts (`PiP`, `Split H`, `Split V`, `70/30`, `C1`, `C2`), paired with noise-gated EASU+RCAS upscaling and 4 real-time GPU LUTs (`TRUE`, `CAMO+`, `IRONBOW`, `NIGHT+`).
+  - **Pro Mission Planner (`MAP` tab):** Click-to-drop Waypoints, GeoFence polygons, & Rally Points; live **Camera Ground Footprint** polygon & **GSD (`cm/px`)** readout; automated **50m Survey Grid** (with cross-hatch), **Corridor Scan**, **Orbit/ROI**, and **Multi-Tier Facade Scan** generators; **2D AGL Profile** chart; **`Export QGC WPL 110`** (`.waypoints`), **`Export QGC .plan`** (JSON), and **`Upload to FC (Bench)`**.
+  - **Engineering, Calibration & Diagnostics (`LOG` tab):** Volumetric 3D Drone 6-Axis Accel, 3D Compass Sphere, Mode-2 RC Radio, Guided ESC & Motor Test, Flight Modes, PID Step-Response, **Searchable Mission Planner `ParameterMetaDataBackup.xml` Dictionary** (`1,000+` params), **Servo PWM & Battery Voltage Divider Calibrator (`BATT_VOLT_MULT`)**, **Dynamic FFT Harmonic Notch**, **Live MAVLink Inspector** (`Hz`/fields), and **`.bin`/`.ulg` DataFlash Scanner**.
+  - **48×36 Small-Object & Camouflage Vision:** `gcs-vision` runs a `< 3 ms` 48×36 2D-corner + hollow-ring background + RGB-vector detector with `TemporalBoxSmoother` IoU tracking, clickable `#N` detection pills to pin the `4x Target Loupe`, and synchronized `.srt` telemetry subtitle formatting.
+- **Keyboard & On-HUD Shortcuts:**
+  - **`V`** (or click **`[V] PiP`** HUD pill): Cycle 2-camera layout (`PiP`, `Split H`, `Split V`, `70/30`, `C1`, `C2`)
+  - **`X`** (or click **`SWAP`** HUD pill): Swap Camera 1 / Camera 2
+  - **`L`** (or click **`LUT [L]`** HUD pill): Cycle GPU LUT (`True Color`, `Camo+`, `Ironbow`, `Night+`)
+  - **`P`**: Drop AR `POI` PinPoint onto HUD & Map | **`H`**: Toggle `P1 -> Z1` AR path
+  - **`M`** (or click **`N`/`HDG`** minimap pill): Toggle North-Lock / Nose-Lock
+  - **`Z`**: Toggle 4x Target Loupe | **`R`**: Toggle recording | **`F11`**: Fullscreen | **`F9`**: Power Profile (`COMP MAX` $\leftrightarrow$ `AUTO` $\leftrightarrow$ `ECO`). Drag PiP to move, scroll to resize, double-click to swap.
 
 ---
 

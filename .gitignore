@@ -32,8 +32,10 @@ sim_ros2/log/
 .DS_Store
 Thumbs.db
 
-# Rust / isdc-gcs build artifacts
+# Rust / isdc-gcs build artifacts & local field caches
 isdc-gcs/target/
 isdc-gcs/edge-rpi/target/
+isdc-gcs/isdc_map_cache/
+isdc-gcs/isdc_recordings/
 *.pdb
 firmware/**/.pio/

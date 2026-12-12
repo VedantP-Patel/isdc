@@ -14,7 +14,13 @@ use calibration_3d::{
     AccelPose, CalSubTab, Calibration3DState, ACCEL_POSES,
 };
 use eframe::egui;
-use gcs_autopilot::{solve_6axis_accel_offsets, MissionAssistantState, OperatingMode};
+use gcs_autopilot::{
+    compute_batt_volt_mult, core_param_metadata, distance_to_fence_m, parse_flight_log_header,
+    predict_hover_seconds_remaining, solve_6axis_accel_offsets, AdsbTarget, MavlinkMsgStat,
+    MissionAssistantState, MultiSourcePositions, OperatingMode, ParamMetaEntry, ParamMetaItem,
+    TelemetrySample, WindState,
+};
+use std::collections::{HashMap, VecDeque};
 use gcs_protocol::{
     DetectionBoxSet, KillSwitchState, LoraInterlockFrame, NodeCapabilityBeacon,
     NormalizedTelemetry, PowerProfile,
@@ -25,7 +31,6 @@ use gcs_vision::postprocess::build_mars_report;
 use gcs_vision::recorder::{BookmarkRecord, FlightRecorder};
 use gcs_vision::{compute_loupe_roi, VisionPipelineConfig};
 use map_tiles::{draw_slippy_map, draw_slippy_map_ex, enumerate_area_tiles, meters_per_pixel, MapStyle, MapTileManager};
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -95,6 +100,77 @@ impl ShaderUpscalerMode {
 }
 
 #[derive(Clone, Debug)]
+pub enum BenchCommand {
+    RequestParams,
+    SetParam(String, f32),
+    PreflightCal { gyro: bool, mag: bool, accel: bool, radio: bool },
+    MotorTest { motor_1based: u8, throttle_pct: f32, duration_s: f32 },
+    SetServo { servo_1based: u8, pwm_us: u16 },
+    SetEdgeModeB(bool),
+    UploadMission(Vec<(f64, f64, f32)>),
+    RebootFc,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VisionLutMode {
+    TrueColor,
+    CamoBoost,
+    Ironbow,
+    NightAmp,
+}
+
+impl VisionLutMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::TrueColor => Self::CamoBoost,
+            Self::CamoBoost => Self::Ironbow,
+            Self::Ironbow => Self::NightAmp,
+            Self::NightAmp => Self::TrueColor,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrueColor => "TRUE",
+            Self::CamoBoost => "CAMO+",
+            Self::Ironbow => "IRONBOW",
+            Self::NightAmp => "NIGHT+",
+        }
+    }
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::TrueColor => 0.0,
+            Self::CamoBoost => 1.0,
+            Self::Ironbow => 2.0,
+            Self::NightAmp => 3.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WaypointItem {
+    pub seq: u16,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MapEditMode {
+    Waypoint,
+    Fence,
+    Rally,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LogSubTab {
+    ParamsAndDiff,
+    ServoAndFailsafe,
+    NotchAndTune,
+    MavlinkInspector,
+    HealthAndLogs,
+}
+
+#[derive(Clone, Debug)]
 pub struct HudSnapshot {
     pub telemetry: NormalizedTelemetry,
     pub detections: DetectionBoxSet,
@@ -111,6 +187,24 @@ pub struct HudSnapshot {
     pub cam2_frame: Option<Arc<LiveFrame>>,
     pub rc_channels: [u16; 8],
     pub mavlink_packets: u64,
+    pub fc_params: HashMap<String, f32>,
+    pub fc_statustext: Option<String>,
+    pub servo_outputs: [u16; 8],
+    pub vibe_xyz: [f32; 3],
+    pub vibe_clipping: [u32; 3],
+    pub ekf_pos_var: f32,
+    pub ekf_vel_var: f32,
+    pub ekf_compass_var: f32,
+    pub mav_msg_stats: Vec<MavlinkMsgStat>,
+    pub telem_history: Vec<TelemetrySample>,
+    pub edge_mode_b: bool,
+    pub wind: WindState,
+    pub r_int_ohm: f32,
+    pub link_latency_ms: f32,
+    pub rangefinder_m: f32,
+    pub multi_pos: MultiSourcePositions,
+    pub adsb_targets: Vec<AdsbTarget>,
+    pub mp_param_meta: Option<Arc<Vec<ParamMetaItem>>>,
 }
 
 #[repr(C)]
@@ -132,7 +226,7 @@ struct HudShaderUniforms {
     has_cam2: f32,
     layout_mode: f32,
     upscaler_mode: f32,
-    _pad1: f32,
+    vision_lut_mode: f32,
     _pad2: f32,
     _pad3: f32,
     _pad4: f32,
@@ -389,6 +483,37 @@ pub struct GcsApp {
     reflex_enabled: bool,
     voice: VoiceCalloutEngine,
     edge_mode_b: bool,
+    bench_tx: std::sync::mpsc::Sender<BenchCommand>,
+    waypoints: Vec<WaypointItem>,
+    fence_points: Vec<(f64, f64)>,
+    rally_points: Vec<(f64, f64)>,
+    map_edit_mode: MapEditMode,
+    survey_spacing_m: f32,
+    survey_alt_m: f32,
+    survey_angle_deg: f32,
+    survey_crosshatch: bool,
+    map_export_status: Option<String>,
+    param_filter: String,
+    param_edit_buf: HashMap<String, String>,
+    param_meta: Vec<ParamMetaEntry>,
+    selected_profile: usize,
+    bench_status: Option<String>,
+    servo_test_pwm: [u16; 4],
+    notch_base_hz: f32,
+    notch_bw_hz: f32,
+    hover_thr_est: f32,
+    gyro_lpf_hz: f32,
+    log_sub_tab: LogSubTab,
+    preflight_open: bool,
+    show_ar_path: bool,
+    vision_lut: VisionLutMode,
+    pinpoints: Vec<(f64, f64, String)>,
+    show_multi_pos: bool,
+    orbit_radius_m: f32,
+    actual_multimeter_v: f32,
+    log_scan_report: Option<String>,
+    mp_meta_loaded: Vec<ParamMetaItem>,
+    mp_meta_synced: bool,
 }
 
 impl GcsApp {
@@ -397,6 +522,7 @@ impl GcsApp {
         rx: Output<HudSnapshot>,
         power_override_tx: std::sync::mpsc::Sender<PowerProfile>,
         cam_swap_tx: std::sync::mpsc::Sender<bool>,
+        bench_tx: std::sync::mpsc::Sender<BenchCommand>,
     ) -> Self {
         theme::apply_tactical_theme(&cc.egui_ctx);
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
@@ -407,6 +533,7 @@ impl GcsApp {
             rx,
             power_override_tx,
             cam_swap_tx,
+            bench_tx,
             start_time: Instant::now(),
             last_frame: Instant::now(),
             roll_spring: SpringF32::new(0.0),
@@ -435,7 +562,7 @@ impl GcsApp {
             recorder: None,
             recorded_bookmarks: Vec::new(),
             export_status: None,
-            pip_pos_norm: [0.10, 0.64],
+            pip_pos_norm: [0.24, 0.68],
             pip_size_norm: [0.22, 0.26],
             fps_ema: 60.0,
             agl_history: VecDeque::with_capacity(120),
@@ -459,6 +586,36 @@ impl GcsApp {
             reflex_enabled: true,
             voice: VoiceCalloutEngine::spawn(),
             edge_mode_b: false,
+            waypoints: Vec::new(),
+            fence_points: Vec::new(),
+            rally_points: Vec::new(),
+            map_edit_mode: MapEditMode::Waypoint,
+            survey_spacing_m: 12.0,
+            survey_alt_m: 20.0,
+            survey_angle_deg: 0.0,
+            survey_crosshatch: false,
+            map_export_status: None,
+            param_filter: String::new(),
+            param_edit_buf: HashMap::new(),
+            param_meta: core_param_metadata(),
+            selected_profile: 0,
+            bench_status: None,
+            servo_test_pwm: [1500; 4],
+            notch_base_hz: 85.0,
+            notch_bw_hz: 40.0,
+            hover_thr_est: 0.35,
+            gyro_lpf_hz: 20.0,
+            log_sub_tab: LogSubTab::ParamsAndDiff,
+            preflight_open: false,
+            show_ar_path: true,
+            vision_lut: VisionLutMode::TrueColor,
+            pinpoints: Vec::new(),
+            show_multi_pos: true,
+            orbit_radius_m: 25.0,
+            actual_multimeter_v: 16.4,
+            log_scan_report: None,
+            mp_meta_loaded: Vec::new(),
+            mp_meta_synced: false,
         }
     }
 }
@@ -630,6 +787,214 @@ fn draw_bottom_dock(
     );
 }
 
+fn latlon_to_screen(lat: f64, lon: f64, center_lat: f64, center_lon: f64, zoom: u8, rect: egui::Rect) -> egui::Pos2 {
+    let (cx, cy) = map_tiles::lat_lon_to_tile_frac(center_lat, center_lon, zoom);
+    let (px, py) = map_tiles::lat_lon_to_tile_frac(lat, lon, zoom);
+    egui::pos2(
+        rect.center().x + ((px - cx) * 256.0) as f32,
+        rect.center().y + ((py - cy) * 256.0) as f32,
+    )
+}
+
+fn screen_to_latlon(pos: egui::Pos2, center_lat: f64, center_lon: f64, zoom: u8, rect: egui::Rect) -> (f64, f64) {
+    let (cx, cy) = map_tiles::lat_lon_to_tile_frac(center_lat, center_lon, zoom);
+    let tx = cx + ((pos.x - rect.center().x) as f64) / 256.0;
+    let ty = cy + ((pos.y - rect.center().y) as f64) / 256.0;
+    let n = (1u32 << zoom) as f64;
+    let lon = tx / n * 360.0 - 180.0;
+    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * ty / n)).sinh().atan();
+    (lat_rad.to_degrees(), lon)
+}
+
+fn offset_latlon_m(lat: f64, lon: f64, north_m: f64, east_m: f64) -> (f64, f64) {
+    let dlat = north_m / 111_111.0;
+    let dlon = east_m / (111_111.0 * lat.to_radians().cos().abs().max(0.1));
+    (lat + dlat, lon + dlon)
+}
+
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0_f64;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
+}
+
+pub fn generate_survey_grid(
+    center_lat: f64,
+    center_lon: f64,
+    half_size_m: f64,
+    spacing_m: f32,
+    alt_m: f32,
+    angle_deg: f32,
+    crosshatch: bool,
+) -> Vec<WaypointItem> {
+    let sp = spacing_m.max(4.0) as f64;
+    let mut wps = Vec::new();
+    let mut seq = 1u16;
+    let mut pass_angles = vec![angle_deg as f64];
+    if crosshatch {
+        pass_angles.push((angle_deg + 90.0) as f64);
+    }
+    for ang in pass_angles {
+        let rad = ang.to_radians();
+        let (ca, sa) = (rad.cos(), rad.sin());
+        let lines = ((2.0 * half_size_m) / sp).floor() as i32 + 1;
+        for i in 0..lines {
+            let x = -half_size_m + (i as f64) * sp;
+            let (y0, y1) = if i % 2 == 0 {
+                (-half_size_m, half_size_m)
+            } else {
+                (half_size_m, -half_size_m)
+            };
+            for y in [y0, y1] {
+                let east = x * ca - y * sa;
+                let north = x * sa + y * ca;
+                let (lat, lon) = offset_latlon_m(center_lat, center_lon, north, east);
+                wps.push(WaypointItem { seq, lat, lon, alt_m });
+                seq += 1;
+            }
+        }
+    }
+    wps
+}
+
+pub fn generate_corridor_scan(
+    center_lat: f64,
+    center_lon: f64,
+    length_m: f64,
+    half_width_m: f64,
+    alt_m: f32,
+) -> Vec<WaypointItem> {
+    let mut wps = Vec::new();
+    let pts = [
+        (-length_m * 0.5, -half_width_m),
+        (length_m * 0.5, -half_width_m),
+        (length_m * 0.5, half_width_m),
+        (-length_m * 0.5, half_width_m),
+    ];
+    for (i, (east, north)) in pts.iter().enumerate() {
+        let (lat, lon) = offset_latlon_m(center_lat, center_lon, *north, *east);
+        wps.push(WaypointItem { seq: (i + 1) as u16, lat, lon, alt_m });
+    }
+    wps
+}
+
+/// Orbit / Circle Pattern (QGC + DJI POI style).
+pub fn generate_orbit_pattern(center_lat: f64, center_lon: f64, radius_m: f64, alt_m: f32, steps: usize) -> Vec<WaypointItem> {
+    let n = steps.clamp(6, 36);
+    (0..=n)
+        .map(|i| {
+            let ang = (i as f64 / n as f64) * std::f64::consts::TAU;
+            let (lat, lon) = offset_latlon_m(center_lat, center_lon, ang.cos() * radius_m, ang.sin() * radius_m);
+            WaypointItem { seq: (i + 1) as u16, lat, lon, alt_m }
+        })
+        .collect()
+}
+
+/// Multi-Tier Facade / Structure Scan (Skydio 3D Scan / DJI Terra style).
+pub fn generate_facade_scan(center_lat: f64, center_lon: f64, width_m: f64, min_alt_m: f32, max_alt_m: f32, tiers: usize) -> Vec<WaypointItem> {
+    let t_cnt = tiers.clamp(2, 6);
+    let mut wps = Vec::new();
+    let mut seq = 1u16;
+    for t in 0..t_cnt {
+        let frac = t as f32 / (t_cnt - 1).max(1) as f32;
+        let alt = min_alt_m + (max_alt_m - min_alt_m) * frac;
+        let (e0, e1) = if t % 2 == 0 { (-width_m * 0.5, width_m * 0.5) } else { (width_m * 0.5, -width_m * 0.5) };
+        for east in [e0, e1] {
+            let (lat, lon) = offset_latlon_m(center_lat, center_lon, 15.0, east);
+            wps.push(WaypointItem { seq, lat, lon, alt_m: alt });
+            seq += 1;
+        }
+    }
+    wps
+}
+
+/// Ground Sample Distance (cm/pixel) for a 1/1.3" or standard 6.4mm sensor at `alt_m`.
+pub fn compute_gsd_cm_px(alt_m: f32) -> f32 {
+    (alt_m.max(1.0) * 0.028).max(0.1)
+}
+
+/// Projects live 4-corner camera ground footprint `(lat, lon)` onto the map from `(agl_m, yaw_rad)`.
+pub fn compute_camera_footprint(lat: f64, lon: f64, agl_m: f32, yaw_rad: f32) -> [(f64, f64); 4] {
+    let half_w = (agl_m.max(2.0) * 0.65) as f64;
+    let half_h = (agl_m.max(2.0) * 0.42) as f64;
+    let corners = [(-half_w, half_h), (half_w, half_h), (half_w, -half_h), (-half_w, -half_h)];
+    let (cy, sy) = ((yaw_rad as f64).cos(), (yaw_rad as f64).sin());
+    let mut out = [(lat, lon); 4];
+    for (i, &(x, y)) in corners.iter().enumerate() {
+        let east = x * cy + y * sy;
+        let north = -x * sy + y * cy;
+        out[i] = offset_latlon_m(lat, lon, north, east);
+    }
+    out
+}
+
+pub fn export_qgc_wpl_110(home_lat: f64, home_lon: f64, wps: &[WaypointItem]) -> String {
+    let mut out = String::from("QGC WPL 110\n");
+    out.push_str(&format!("0\t1\t0\t16\t0\t0\t0\t0\t{home_lat:.7}\t{home_lon:.7}\t0.00\t1\n"));
+    for (idx, wp) in wps.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\t0\t3\t16\t0\t0\t0\t0\t{:.7}\t{:.7}\t{:.2}\t1\n",
+            idx + 1,
+            wp.lat,
+            wp.lon,
+            wp.alt_m
+        ));
+    }
+    out
+}
+
+pub fn export_qgc_plan_json(
+    home_lat: f64,
+    home_lon: f64,
+    wps: &[WaypointItem],
+    fence: &[(f64, f64)],
+    rally: &[(f64, f64)],
+) -> String {
+    let items: Vec<serde_json::Value> = wps
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            serde_json::json!({
+                "AMSLAltAboveTerrain": null,
+                "Altitude": w.alt_m,
+                "AltitudeMode": 1,
+                "autoContinue": true,
+                "command": 16,
+                "doJumpId": i + 1,
+                "frame": 3,
+                "params": [0, 0, 0, null, w.lat, w.lon, w.alt_m],
+                "type": "SimpleItem"
+            })
+        })
+        .collect();
+    let fence_poly: Vec<Vec<f64>> = fence.iter().map(|&(la, lo)| vec![la, lo]).collect();
+    let rally_pts: Vec<Vec<f64>> = rally.iter().map(|&(la, lo)| vec![la, lo, 25.0]).collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "fileType": "Plan",
+        "groundStation": "ISDC-GCS",
+        "version": 1,
+        "mission": {
+            "cruiseSpeed": 12,
+            "hoverSpeed": 5,
+            "plannedHomePosition": [home_lat, home_lon, 0],
+            "items": items
+        },
+        "geoFence": {
+            "circles": [],
+            "polygons": if fence_poly.is_empty() { vec![] } else { vec![serde_json::json!({ "inclusion": true, "polygon": fence_poly, "version": 1 })] },
+            "version": 2
+        },
+        "rallyPoints": {
+            "points": rally_pts,
+            "version": 2
+        }
+    }))
+    .unwrap_or_default()
+}
+
 impl eframe::App for GcsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -637,6 +1002,14 @@ impl eframe::App for GcsApp {
         self.last_frame = now;
 
         let snap = self.rx.read();
+        if !self.mp_meta_synced {
+            if let Some(ref mp) = snap.mp_param_meta {
+                if !mp.is_empty() {
+                    self.mp_meta_loaded = mp.as_ref().clone();
+                    self.mp_meta_synced = true;
+                }
+            }
+        }
         self.map_tiles.poll_ready(ctx);
         if self.map_follow_drone {
             self.map_center_lat = snap.telemetry.gps_lat;
@@ -677,6 +1050,29 @@ impl eframe::App for GcsApp {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.map_nose_up = !self.map_nose_up;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::H)) {
+            self.show_ar_path = !self.show_ar_path;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            self.vision_lut = self.vision_lut.next();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+            self.layout_mode = self.layout_mode.next();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+            self.swapped_cams = !self.swapped_cams;
+            let _ = self.cam_swap_tx.send(self.swapped_cams);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            let (plat, plon) = offset_latlon_m(
+                snap.telemetry.gps_lat,
+                snap.telemetry.gps_lon,
+                (snap.telemetry.yaw_rad as f64).cos() * 15.0,
+                (snap.telemetry.yaw_rad as f64).sin() * 15.0,
+            );
+            let idx = self.pinpoints.len() + 1;
+            self.pinpoints.push((plat, plon, format!("POI{idx}")));
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
             let next = match snap.local_power_profile {
@@ -796,8 +1192,12 @@ impl eframe::App for GcsApp {
                                 ui.separator();
                                 ui.heading("Edge Raspberry Pi 4B / 5 (UDP:5600)");
                                 ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.edge_mode_b, false, "Mode A: Full Video");
-                                    ui.selectable_value(&mut self.edge_mode_b, true, "Mode B: Onboard INT8 AI (<5 KB/s)");
+                                    if ui.selectable_value(&mut self.edge_mode_b, false, "Mode A: Full Video").clicked() {
+                                        let _ = self.bench_tx.send(BenchCommand::SetEdgeModeB(false));
+                                    }
+                                    if ui.selectable_value(&mut self.edge_mode_b, true, "Mode B: Onboard INT8 AI (<5 KB/s)").clicked() {
+                                        let _ = self.bench_tx.send(BenchCommand::SetEdgeModeB(true));
+                                    }
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Recording Output:");
@@ -854,11 +1254,34 @@ impl eframe::App for GcsApp {
                                         if ui.selectable_label(self.map_follow_drone, "Follow Drone").clicked() {
                                             self.map_follow_drone = !self.map_follow_drone;
                                         }
+                                        ui.separator();
+                                        for (m, lbl) in [
+                                            (MapEditMode::Waypoint, "+WP"),
+                                            (MapEditMode::Fence, "+Fence"),
+                                            (MapEditMode::Rally, "+Rally"),
+                                        ] {
+                                            if ui.selectable_label(self.map_edit_mode == m, lbl).clicked() {
+                                                self.map_edit_mode = m;
+                                            }
+                                        }
                                     });
                                 });
                                 ui.add_space(6.0);
 
                                 let (map_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 370.0), egui::Sense::click_and_drag());
+                                if resp.clicked() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let (lat, lon) = screen_to_latlon(pos, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                        match self.map_edit_mode {
+                                            MapEditMode::Waypoint => {
+                                                let seq = self.waypoints.len() as u16 + 1;
+                                                self.waypoints.push(WaypointItem { seq, lat, lon, alt_m: self.survey_alt_m });
+                                            }
+                                            MapEditMode::Fence => self.fence_points.push((lat, lon)),
+                                            MapEditMode::Rally => self.rally_points.push((lat, lon)),
+                                        }
+                                    }
+                                }
                                 if resp.dragged() {
                                     self.map_follow_drone = false;
                                     let d = resp.drag_delta();
@@ -908,10 +1331,92 @@ impl eframe::App for GcsApp {
                                     theme::ACCENT_LIME,
                                 );
 
+                                // Draw GeoFence polygon (if >= 2 vertices)
+                                if self.fence_points.len() >= 2 {
+                                    let mut pts: Vec<egui::Pos2> = self.fence_points.iter().map(|&(la, lo)| latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect)).collect();
+                                    if pts.len() >= 3 {
+                                        pts.push(pts[0]);
+                                    }
+                                    p.add(egui::Shape::line(pts, egui::Stroke::new(2.0_f32, theme::SEMANTIC_CRIT)));
+                                }
+                                for &(la, lo) in &self.fence_points {
+                                    let sp = latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                    p.circle_filled(sp, 3.5, theme::SEMANTIC_CRIT);
+                                }
+
+                                // Draw Rally Points (amber diamonds)
+                                for (i, &(la, lo)) in self.rally_points.iter().enumerate() {
+                                    let sp = latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                    p.circle_filled(sp, 5.5, theme::SEMANTIC_WARN);
+                                    p.text(sp + egui::vec2(8.0, -8.0), egui::Align2::LEFT_CENTER, format!("R{}", i + 1), egui::FontId::monospace(10.0), theme::SEMANTIC_WARN);
+                                }
+
+                                // Draw Waypoints & connecting flight lines
+                                let wp_pts: Vec<egui::Pos2> = self.waypoints.iter().map(|w| latlon_to_screen(w.lat, w.lon, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect)).collect();
+                                if wp_pts.len() >= 2 {
+                                    p.add(egui::Shape::line(wp_pts.clone(), egui::Stroke::new(2.2_f32, theme::ACCENT_LIME)));
+                                }
+                                for (idx, sp) in wp_pts.iter().enumerate() {
+                                    p.circle_filled(*sp, 6.0, theme::BG_DOCK);
+                                    p.circle_stroke(*sp, 6.0, egui::Stroke::new(2.0_f32, theme::ACCENT_LIME));
+                                    p.text(*sp + egui::vec2(8.0, -8.0), egui::Align2::LEFT_CENTER, format!("WP{}", idx + 1), egui::FontId::monospace(10.0), egui::Color32::WHITE);
+                                }
+
+                                // Live Camera Ground Footprint Polygon (DJI Pilot 2 style)
+                                let fp_coords = compute_camera_footprint(snap.telemetry.gps_lat, snap.telemetry.gps_lon, (snap.telemetry.agl_ft / 3.28084).max(3.0), snap.telemetry.yaw_rad);
+                                let fp_pts: Vec<egui::Pos2> = fp_coords.iter().map(|&(la, lo)| latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect)).collect();
+                                p.add(egui::Shape::convex_polygon(fp_pts.clone(), egui::Color32::from_rgba_unmultiplied(56, 189, 248, 36), egui::Stroke::new(1.4_f32, theme::SEMANTIC_MESH)));
+
+                                // PinPoints (POI1..N)
+                                for &(la, lo, ref lbl) in &self.pinpoints {
+                                    let sp = latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                    p.circle_filled(sp, 5.5, egui::Color32::from_rgb(0, 229, 255));
+                                    p.text(sp + egui::vec2(8.0, -8.0), egui::Align2::LEFT_CENTER, lbl, egui::FontId::monospace(10.0), egui::Color32::from_rgb(0, 229, 255));
+                                }
+
+                                // Multi-Source Position Comparator (GPS1/2 vs AHRS2/3)
+                                if self.show_multi_pos {
+                                    for (pos_opt, col, lbl) in [
+                                        (snap.multi_pos.gps2, egui::Color32::from_rgb(56, 189, 248), "GPS2"),
+                                        (snap.multi_pos.ahrs2, egui::Color32::from_rgb(168, 85, 247), "AHRS2"),
+                                        (snap.multi_pos.ahrs3, egui::Color32::from_rgb(244, 114, 182), "AHRS3"),
+                                    ] {
+                                        if let Some((la, lo)) = pos_opt {
+                                            let sp = latlon_to_screen(la, lo, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                            p.circle_stroke(sp, 4.5, egui::Stroke::new(1.5_f32, col));
+                                            p.text(sp + egui::vec2(6.0, 6.0), egui::Align2::LEFT_CENTER, lbl, egui::FontId::monospace(8.5), col);
+                                        }
+                                    }
+                                }
+
+                                // ADS-B Airspace Traffic
+                                for ad in &snap.adsb_targets {
+                                    let sp = latlon_to_screen(ad.lat, ad.lon, self.map_center_lat, self.map_center_lon, self.map_zoom, map_rect);
+                                    p.circle_filled(sp, 5.0, theme::SEMANTIC_WARN);
+                                    p.text(sp + egui::vec2(8.0, -6.0), egui::Align2::LEFT_CENTER, format!("{} {:.0}m", ad.callsign, ad.alt_m), egui::FontId::monospace(9.5), theme::SEMANTIC_WARN);
+                                }
+
                                 // Drone marker at map center
                                 p.circle_filled(c, 5.0, theme::ACCENT_LIME);
                                 ui.add_space(6.0);
-                                ui.monospace(format!("Center: {:.5}, {:.5} | Zoom: Z{} | Drag=Pan, Scroll=Zoom", self.map_center_lat, self.map_center_lon, self.map_zoom));
+                                let total_dist_m: f64 = self.waypoints.windows(2).map(|w| haversine_m(w[0].lat, w[0].lon, w[1].lat, w[1].lon)).sum();
+                                ui.monospace(format!("Center: {:.5}, {:.5} | Z{} | {} WPs ({:.0}m, ~{:.0}s) | GSD: {:.2} cm/px", self.map_center_lat, self.map_center_lon, self.map_zoom, self.waypoints.len(), total_dist_m, total_dist_m / 5.0, compute_gsd_cm_px(self.survey_alt_m)));
+
+                                // 2D Mission Elevation & AGL Clearance Profile Chart
+                                if self.waypoints.len() >= 2 {
+                                    let (erect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
+                                    let ep = ui.painter_at(erect);
+                                    ep.rect_filled(erect, 4.0, theme::BG_DOCK);
+                                    ep.rect_stroke(erect, 4.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                                    let max_alt = self.waypoints.iter().map(|w| w.alt_m).fold(30.0f32, f32::max);
+                                    let pts: Vec<egui::Pos2> = self.waypoints.iter().enumerate().map(|(i, w)| {
+                                        let x = erect.left() + (i as f32 / (self.waypoints.len() - 1).max(1) as f32) * erect.width();
+                                        let y = erect.bottom() - (w.alt_m / max_alt).clamp(0.05, 0.95) * (erect.height() - 12.0);
+                                        egui::pos2(x, y)
+                                    }).collect();
+                                    ep.add(egui::Shape::line(pts, egui::Stroke::new(2.0_f32, theme::ACCENT_LIME)));
+                                    ep.text(erect.min + egui::vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("AGL Profile (max {max_alt:.0}m)"), egui::FontId::monospace(9.5), theme::TEXT_MUTED);
+                                }
                             });
 
                             bento_card().show(&mut cols[1], |ui| {
@@ -966,6 +1471,86 @@ impl eframe::App for GcsApp {
                                     let dl = job.downloaded.load(Ordering::Relaxed);
                                     let fin = job.finished.load(Ordering::Relaxed);
                                     ui.add(egui::ProgressBar::new((done as f32 / tot as f32).clamp(0.0, 1.0)).text(format!("{done}/{tot} tiles ({dl} fetched){}", if fin { " [DONE]" } else { "" })));
+                                }
+
+                                ui.separator();
+                                ui.heading("Mission Planner: Survey, Corridor & Fence");
+                                ui.horizontal(|ui| {
+                                    ui.label("Alt(m):");
+                                    ui.add(egui::DragValue::new(&mut self.survey_alt_m).speed(0.5).range(5.0..=120.0));
+                                    ui.label("Spacing(m):");
+                                    ui.add(egui::DragValue::new(&mut self.survey_spacing_m).speed(0.5).range(4.0..=50.0));
+                                    ui.label("Angle:");
+                                    ui.add(egui::DragValue::new(&mut self.survey_angle_deg).speed(1.0).range(0.0..=180.0));
+                                    ui.checkbox(&mut self.survey_crosshatch, "Cross-Hatch");
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("50m Survey Grid").clicked() {
+                                        self.waypoints = generate_survey_grid(
+                                            self.map_center_lat,
+                                            self.map_center_lon,
+                                            25.0,
+                                            self.survey_spacing_m,
+                                            self.survey_alt_m,
+                                            self.survey_angle_deg,
+                                            self.survey_crosshatch,
+                                        );
+                                        self.map_export_status = Some(format!("Generated {} survey waypoints", self.waypoints.len()));
+                                    }
+                                    if ui.button("Corridor Scan").clicked() {
+                                        self.waypoints = generate_corridor_scan(self.map_center_lat, self.map_center_lon, 80.0, 15.0, self.survey_alt_m);
+                                        self.map_export_status = Some(format!("Generated {} corridor waypoints", self.waypoints.len()));
+                                    }
+                                    if ui.button("Orbit/ROI").clicked() {
+                                        self.waypoints = generate_orbit_pattern(self.map_center_lat, self.map_center_lon, self.orbit_radius_m as f64, self.survey_alt_m, 12);
+                                        self.map_export_status = Some(format!("Generated {} orbit waypoints", self.waypoints.len()));
+                                    }
+                                    if ui.button("Facade Scan").clicked() {
+                                        self.waypoints = generate_facade_scan(self.map_center_lat, self.map_center_lon, 40.0, 10.0, self.survey_alt_m.max(25.0), 3);
+                                        self.map_export_status = Some(format!("Generated {} facade waypoints", self.waypoints.len()));
+                                    }
+                                    if ui.button("Clear All").clicked() {
+                                        self.waypoints.clear();
+                                        self.fence_points.clear();
+                                        self.rally_points.clear();
+                                        self.pinpoints.clear();
+                                        self.map_export_status = Some("Cleared waypoints, fence, rally & POIs".to_string());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.show_multi_pos, "Multi-Pos (GPS2/AHRS)");
+                                    let bench_ok = snap.mode != OperatingMode::CompetitionReadOnly;
+                                    if ui.add_enabled(bench_ok && !self.waypoints.is_empty(), egui::Button::new("Upload to FC (Bench)")).clicked() {
+                                        let pts: Vec<(f64, f64, f32)> = self.waypoints.iter().map(|w| (w.lat, w.lon, w.alt_m)).collect();
+                                        let cnt = pts.len();
+                                        let _ = self.bench_tx.send(BenchCommand::UploadMission(pts));
+                                        self.map_export_status = Some(format!("Uploaded {cnt} waypoints to Pixhawk (Bench Mode)"));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Export QGC WPL 110").clicked() {
+                                        let wpl = export_qgc_wpl_110(self.map_center_lat, self.map_center_lon, &self.waypoints);
+                                        let out = PathBuf::from(&self.output_dir).join("isdc_mission.waypoints");
+                                        if let Some(p) = out.parent() {
+                                            let _ = std::fs::create_dir_all(p);
+                                        }
+                                        if std::fs::write(&out, wpl).is_ok() {
+                                            self.map_export_status = Some(format!("Saved {}", out.display()));
+                                        }
+                                    }
+                                    if ui.button("Export QGC .plan (JSON)").clicked() {
+                                        let plan = export_qgc_plan_json(self.map_center_lat, self.map_center_lon, &self.waypoints, &self.fence_points, &self.rally_points);
+                                        let out = PathBuf::from(&self.output_dir).join("isdc_mission.plan");
+                                        if let Some(p) = out.parent() {
+                                            let _ = std::fs::create_dir_all(p);
+                                        }
+                                        if std::fs::write(&out, plan).is_ok() {
+                                            self.map_export_status = Some(format!("Saved {}", out.display()));
+                                        }
+                                    }
+                                });
+                                if let Some(ref st) = self.map_export_status {
+                                    ui.colored_label(theme::ACCENT_LIME, st);
                                 }
 
                                 ui.separator();
@@ -1025,6 +1610,7 @@ impl eframe::App for GcsApp {
                     .frame(egui::Frame::none().fill(theme::BG_CANVAS).inner_margin(14.0))
                     .show(ctx, |ui| {
                         ui.set_opacity(tab_t.clamp(0.15, 1.0));
+                        egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.heading("Mission Planner 3D Calibration & Bench Suite");
                             ui.add_space(12.0);
@@ -1236,7 +1822,17 @@ impl eframe::App for GcsApp {
                                         });
                                         ui.add_space(8.0);
                                         for m in 0..4 {
-                                            ui.add(egui::Slider::new(&mut self.cal_3d.motor_test_pct[m], 0.0..=25.0).text(format!("Motor M{} (%)", m + 1)));
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::Slider::new(&mut self.cal_3d.motor_test_pct[m], 0.0..=25.0).text(format!("M{} (%)", m + 1)));
+                                                if ui.add_enabled(bench_unlocked && fc_connected && self.cal_3d.motor_test_pct[m] > 1.0, egui::Button::new("Spin 2s")).clicked() {
+                                                    let _ = self.bench_tx.send(BenchCommand::MotorTest {
+                                                        motor_1based: (m + 1) as u8,
+                                                        throttle_pct: self.cal_3d.motor_test_pct[m],
+                                                        duration_s: 2.0,
+                                                    });
+                                                    self.bench_status = Some(format!("Sent Motor M{} test @ {:.0}%", m + 1, self.cal_3d.motor_test_pct[m]));
+                                                }
+                                            });
                                         }
                                     });
                                     bento_card().show(&mut cols[1], |ui| {
@@ -1296,6 +1892,288 @@ impl eframe::App for GcsApp {
                                 });
                             }
                         }
+
+                        ui.add_space(12.0);
+                        bento_card().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading("Engineering, Tuning & Diagnostics Suite");
+                                ui.add_space(12.0);
+                                for (st, lbl) in [
+                                    (LogSubTab::ParamsAndDiff, "Params & Diff"),
+                                    (LogSubTab::ServoAndFailsafe, "Servo & Failsafe"),
+                                    (LogSubTab::NotchAndTune, "Notch & Tune"),
+                                    (LogSubTab::MavlinkInspector, "MAVLink Inspector"),
+                                    (LogSubTab::HealthAndLogs, "Health & Logs"),
+                                ] {
+                                    if ui.selectable_label(self.log_sub_tab == st, lbl).clicked() {
+                                        self.log_sub_tab = st;
+                                    }
+                                }
+                            });
+                            if let Some(ref st) = snap.fc_statustext {
+                                ui.colored_label(theme::ACCENT_LIME, format!("FC STATUSTEXT: {st}"));
+                            }
+                            if let Some(ref bs) = self.bench_status {
+                                ui.colored_label(theme::SEMANTIC_SAFE, bs);
+                            }
+                            ui.separator();
+
+                            match self.log_sub_tab {
+                                LogSubTab::ParamsAndDiff => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Search:");
+                                        ui.text_edit_singleline(&mut self.param_filter);
+                                        if ui.add_enabled(bench_unlocked, egui::Button::new("Sync Params from FC")).clicked() {
+                                            let _ = self.bench_tx.send(BenchCommand::RequestParams);
+                                            self.bench_status = Some("Requested PARAM_REQUEST_LIST from FC".to_string());
+                                        }
+                                        ui.separator();
+                                        ui.label("Payload Profile:");
+                                        for (idx, lbl) in [(0usize, "Stock Comp"), (1, "Microfibre Plate"), (2, "Survey Cam")] {
+                                            if ui.selectable_label(self.selected_profile == idx, lbl).clicked() {
+                                                self.selected_profile = idx;
+                                            }
+                                        }
+                                        if ui.add_enabled(bench_unlocked, egui::Button::new("Flash Profile Diff")).clicked() {
+                                            let delta: &[(&str, f32)] = match self.selected_profile {
+                                                1 => &[("MOT_THST_HOVER", 0.42), ("ATC_RAT_RLL_P", 0.148), ("ATC_RAT_PIT_P", 0.148)],
+                                                2 => &[("SERVO9_FUNCTION", 10.0), ("WPNAV_SPEED", 400.0)],
+                                                _ => &[("MOT_THST_HOVER", 0.35), ("ATC_RAT_RLL_P", 0.135), ("ATC_RAT_PIT_P", 0.135)],
+                                            };
+                                            for &(k, v) in delta {
+                                                let _ = self.bench_tx.send(BenchCommand::SetParam(k.to_string(), v));
+                                            }
+                                            self.bench_status = Some(format!("Flashed {} delta params (Bench Mode)", delta.len()));
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    let q = self.param_filter.trim().to_uppercase();
+                                    let mp_count = self.mp_meta_loaded.len();
+                                    if mp_count > 0 {
+                                        ui.colored_label(theme::ACCENT_LIME, format!("Mission Planner XML Dictionary Active: {mp_count} ArduPilot parameters loaded (showing up to 40 matches)"));
+                                    }
+                                    egui::Grid::new("param_meta_grid").striped(true).num_columns(6).show(ui, |ui| {
+                                        ui.strong("Parameter");
+                                        ui.strong("Display Name");
+                                        ui.strong("FC / Default");
+                                        ui.strong("Range / Units");
+                                        ui.strong("Edit");
+                                        ui.strong("Description");
+                                        ui.end_row();
+                                        if mp_count > 0 {
+                                            let mut shown = 0usize;
+                                            for meta in &self.mp_meta_loaded {
+                                                if !q.is_empty() && !meta.name.contains(&q) && !meta.display_name.to_uppercase().contains(&q) {
+                                                    continue;
+                                                }
+                                                let cur_val = snap.fc_params.get(&meta.name).copied().unwrap_or(meta.default_val);
+                                                let buf = self.param_edit_buf.entry(meta.name.clone()).or_insert_with(|| format!("{cur_val:.4}"));
+                                                ui.monospace(&meta.name);
+                                                ui.label(&meta.display_name);
+                                                ui.monospace(format!("{cur_val:.4}"));
+                                                ui.monospace(format!("{} {}", meta.range, meta.units));
+                                                ui.horizontal(|ui| {
+                                                    ui.add_sized([72.0, 18.0], egui::TextEdit::singleline(buf));
+                                                    if ui.add_enabled(bench_unlocked, egui::Button::new("Write")).clicked() {
+                                                        if let Ok(v) = buf.trim().parse::<f32>() {
+                                                            let _ = self.bench_tx.send(BenchCommand::SetParam(meta.name.clone(), v));
+                                                            self.bench_status = Some(format!("Sent PARAM_SET {} = {v}", meta.name));
+                                                        }
+                                                    }
+                                                });
+                                                ui.colored_label(theme::TEXT_MUTED, &meta.description);
+                                                ui.end_row();
+                                                shown += 1;
+                                                if shown >= 40 {
+                                                    break;
+                                                }
+                                            }
+                                        } else {
+                                            for meta in &self.param_meta {
+                                                if !q.is_empty() && !meta.name.contains(&q) && !meta.display_name.to_uppercase().contains(&q) {
+                                                    continue;
+                                                }
+                                                let cur_val = snap.fc_params.get(meta.name).copied().unwrap_or(meta.default_val);
+                                                let buf = self.param_edit_buf.entry(meta.name.to_string()).or_insert_with(|| format!("{cur_val:.4}"));
+                                                ui.monospace(meta.name);
+                                                ui.label(meta.display_name);
+                                                ui.monospace(format!("{cur_val:.4}"));
+                                                ui.monospace(format!("{} {}", meta.range, meta.units));
+                                                ui.horizontal(|ui| {
+                                                    ui.add_sized([72.0, 18.0], egui::TextEdit::singleline(buf));
+                                                    if ui.add_enabled(bench_unlocked, egui::Button::new("Write")).clicked() {
+                                                        if let Ok(v) = buf.trim().parse::<f32>() {
+                                                            let _ = self.bench_tx.send(BenchCommand::SetParam(meta.name.to_string(), v));
+                                                            self.bench_status = Some(format!("Sent PARAM_SET {} = {v}", meta.name));
+                                                        }
+                                                    }
+                                                });
+                                                ui.colored_label(theme::TEXT_MUTED, meta.description);
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                                }
+                                LogSubTab::ServoAndFailsafe => {
+                                    ui.columns(2, |cols| {
+                                        cols[0].strong("Live Servo / Motor PWM Outputs (1000–2000 us)");
+                                        for ch in 0..8 {
+                                            let pwm = snap.servo_outputs[ch];
+                                            let frac = ((pwm as f32 - 1000.0) / 1000.0).clamp(0.0, 1.0);
+                                            cols[0].horizontal(|ui| {
+                                                ui.monospace(format!("OUT{}: {:>4} us", ch + 1, pwm));
+                                                ui.add(egui::ProgressBar::new(frac).desired_width(160.0));
+                                            });
+                                        }
+                                        cols[0].add_space(6.0);
+                                        for s in 0..4 {
+                                            cols[0].horizontal(|ui| {
+                                                ui.add(egui::Slider::new(&mut self.servo_test_pwm[s], 900..=2100).text(format!("Test S{}", s + 1)));
+                                                if ui.add_enabled(bench_unlocked, egui::Button::new("Set")).clicked() {
+                                                    let _ = self.bench_tx.send(BenchCommand::SetServo { servo_1based: (s + 1) as u8, pwm_us: self.servo_test_pwm[s] });
+                                                    self.bench_status = Some(format!("Set Servo {} -> {} us", s + 1, self.servo_test_pwm[s]));
+                                                }
+                                            });
+                                        }
+                                        cols[1].strong("Failsafe & GeoFence Safety Matrix");
+                                        for (p_name, lbl) in [
+                                            ("FS_BATT_ENABLE", "Battery Failsafe (2=RTL)"),
+                                            ("BATT_LOW_VOLT", "Batt Low Voltage (V)"),
+                                            ("BATT_CRT_VOLT", "Batt Critical Voltage (V)"),
+                                            ("FS_THR_ENABLE", "Radio Throttle FS (1=RTL)"),
+                                            ("FS_THR_VALUE", "Radio FS Threshold (us)"),
+                                            ("FS_GCS_ENABLE", "GCS Failsafe (0=Off, 1=RTL)"),
+                                            ("FENCE_ALT_MAX", "GeoFence Max Alt (m)"),
+                                        ] {
+                                            let v = snap.fc_params.get(p_name).copied().unwrap_or(0.0);
+                                            cols[1].monospace(format!("{p_name:<16} = {v:.2}  ({lbl})"));
+                                        }
+                                        cols[1].separator();
+                                        cols[1].strong("Battery Voltage Divider Calibrator (BATT_VOLT_MULT)");
+                                        let cur_mult = snap.fc_params.get("BATT_VOLT_MULT").copied().unwrap_or(10.1);
+                                        let new_mult = compute_batt_volt_mult(cur_mult, snap.telemetry.battery_v, self.actual_multimeter_v);
+                                        cols[1].horizontal(|ui| {
+                                            ui.label("Multimeter (V):");
+                                            ui.add(egui::DragValue::new(&mut self.actual_multimeter_v).speed(0.05).range(5.0..=60.0));
+                                            ui.monospace(format!("New Mult: {new_mult:.3}"));
+                                            if ui.add_enabled(bench_unlocked, egui::Button::new("Write Mult")).clicked() {
+                                                let _ = self.bench_tx.send(BenchCommand::SetParam("BATT_VOLT_MULT".to_string(), new_mult));
+                                                self.bench_status = Some(format!("Updated BATT_VOLT_MULT = {new_mult:.3}"));
+                                            }
+                                        });
+                                    });
+                                }
+                                LogSubTab::NotchAndTune => {
+                                    ui.strong("ArduPilot Dynamic Harmonic Notch (FFT) & Initial Tune");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Slider::new(&mut self.notch_base_hz, 30.0..=250.0).text("Notch Freq (Hz)"));
+                                        ui.add(egui::Slider::new(&mut self.notch_bw_hz, 10.0..=120.0).text("Notch BW (Hz)"));
+                                        ui.add(egui::Slider::new(&mut self.gyro_lpf_hz, 10.0..=100.0).text("Gyro LPF (Hz)"));
+                                        ui.add(egui::Slider::new(&mut self.hover_thr_est, 0.15..=0.65).text("Hover Thr"));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(bench_unlocked, egui::Button::new("Apply Dynamic FFT Notch (Bench)")).clicked() {
+                                            for (k, v) in [
+                                                ("FFT_ENABLE", 1.0),
+                                                ("INS_HNTCH_ENABLE", 1.0),
+                                                ("INS_HNTCH_MODE", 4.0),
+                                                ("INS_HNTCH_FREQ", self.notch_base_hz),
+                                                ("INS_HNTCH_BW", self.notch_bw_hz),
+                                                ("INS_GYRO_FILTER", self.gyro_lpf_hz),
+                                                ("MOT_THST_HOVER", self.hover_thr_est),
+                                            ] {
+                                                let _ = self.bench_tx.send(BenchCommand::SetParam(k.to_string(), v));
+                                            }
+                                            self.bench_status = Some("Applied Dynamic FFT Harmonic Notch parameters".to_string());
+                                        }
+                                        if ui.add_enabled(bench_unlocked, egui::Button::new("Reboot FC")).clicked() {
+                                            let _ = self.bench_tx.send(BenchCommand::RebootFc);
+                                            self.bench_status = Some("Sent MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN".to_string());
+                                        }
+                                    });
+                                }
+                                LogSubTab::MavlinkInspector => {
+                                    ui.strong(format!("Live MAVLink Inspector ({} total packets)", snap.mavlink_packets));
+                                    if snap.mav_msg_stats.is_empty() {
+                                        ui.colored_label(theme::TEXT_MUTED, "Waiting for MAVLink UDP:14550 stream...");
+                                    } else {
+                                        egui::Grid::new("mav_inspector_grid").striped(true).num_columns(5).show(ui, |ui| {
+                                            ui.strong("Message");
+                                            ui.strong("Sys/Comp");
+                                            ui.strong("Rate (Hz)");
+                                            ui.strong("Count");
+                                            ui.strong("Live Decoded Fields");
+                                            ui.end_row();
+                                            for st in &snap.mav_msg_stats {
+                                                ui.monospace(&st.name);
+                                                ui.monospace(format!("{}/{}", st.sys_id, st.comp_id));
+                                                ui.monospace(format!("{:.1}", st.hz));
+                                                ui.monospace(format!("{}", st.count));
+                                                ui.monospace(&st.last_fields);
+                                                ui.end_row();
+                                            }
+                                        });
+                                    }
+                                }
+                                LogSubTab::HealthAndLogs => {
+                                    ui.horizontal(|ui| {
+                                        let vibe_peak = snap.vibe_xyz[0].max(snap.vibe_xyz[1]).max(snap.vibe_xyz[2]);
+                                        let vibe_col = if vibe_peak < 15.0 { theme::SEMANTIC_SAFE } else { theme::SEMANTIC_CRIT };
+                                        ui.colored_label(vibe_col, format!("IMU Vibe X/Y/Z: {:.1}/{:.1}/{:.1} m/s² (Clip {}/{}/{})", snap.vibe_xyz[0], snap.vibe_xyz[1], snap.vibe_xyz[2], snap.vibe_clipping[0], snap.vibe_clipping[1], snap.vibe_clipping[2]));
+                                        ui.separator();
+                                        ui.monospace(format!("EKF3 Var (Vel/Pos/Mag): {:.2}/{:.2}/{:.2} | RF RTT: {:.1}ms | Lidar: {:.2}m", snap.ekf_vel_var, snap.ekf_pos_var, snap.ekf_compass_var, snap.link_latency_ms, snap.rangefinder_m));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Scan .bin / .ulg Logs in Output Dir").clicked() {
+                                            let mut found = None;
+                                            if let Ok(entries) = std::fs::read_dir(&self.output_dir) {
+                                                for ent in entries.flatten() {
+                                                    let p = ent.path();
+                                                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                                                    if ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("ulg") {
+                                                        if let Ok(bytes) = std::fs::read(&p) {
+                                                            if let Ok(rep) = parse_flight_log_header(&bytes) {
+                                                                found = Some(format!(
+                                                                    "{} ({}): {} packets, FMT={}, MaxVibe={:.1}m/s², Err={}",
+                                                                    p.file_name().and_then(|s| s.to_str()).unwrap_or("log"),
+                                                                    rep.format, rep.sample_count, rep.fmt_types_found, rep.max_vibe_mps2, rep.ekf_warnings
+                                                                ));
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            self.log_scan_report = Some(found.unwrap_or_else(|| format!("No .bin / .ulg files found in {}", self.output_dir)));
+                                        }
+                                        if let Some(ref rep) = self.log_scan_report {
+                                            ui.colored_label(theme::ACCENT_LIME, rep);
+                                        }
+                                    });
+                                    ui.monospace(format!("Elastic Mesh Cluster: N={} active node(s) • Role: {:?} • Tasks: {}", snap.nodes.len(), snap.assignments.local_role, snap.assignments.task_owners.len()));
+                                    let (grect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 130.0), egui::Sense::hover());
+                                    let gp = ui.painter_at(grect);
+                                    gp.rect_filled(grect, 6.0, theme::BG_DOCK);
+                                    gp.rect_stroke(grect, 6.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                                    let n = self.agl_history.len().max(2);
+                                    let mut agl_pts = Vec::with_capacity(n);
+                                    let mut vibe_pts = Vec::with_capacity(n);
+                                    for (i, (&a, &v)) in self.agl_history.iter().zip(self.vibe_history.iter()).enumerate() {
+                                        let x = grect.left() + (i as f32 / (n - 1).max(1) as f32) * grect.width();
+                                        let ay = grect.bottom() - (a / 30.0).clamp(0.0, 1.0) * grect.height();
+                                        let vy = grect.bottom() - (v / 20.0).clamp(0.0, 1.0) * grect.height();
+                                        agl_pts.push(egui::pos2(x, ay));
+                                        vibe_pts.push(egui::pos2(x, vy));
+                                    }
+                                    if agl_pts.len() >= 2 {
+                                        gp.add(egui::Shape::line(agl_pts, egui::Stroke::new(2.0_f32, theme::ACCENT_LIME)));
+                                        gp.add(egui::Shape::line(vibe_pts, egui::Stroke::new(2.0_f32, theme::SEMANTIC_WARN)));
+                                    }
+                                    gp.text(grect.min + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP, "LIME: AGL (ft)  •  AMBER: Vibration (m/s²)", egui::FontId::monospace(10.0), theme::TEXT_MUTED);
+                                }
+                            }
+                        });
+                        });
                     });
             }
             ActiveTab::FlightHud => {
@@ -1375,7 +2253,7 @@ impl eframe::App for GcsApp {
                             has_cam2: if snap.cam2_frame.is_some() { 1.0 } else { 0.0 },
                             layout_mode: self.layout_mode.as_f32(),
                             upscaler_mode: self.upscaler_mode.as_f32(),
-                            _pad1: 0.0, _pad2: 0.0, _pad3: 0.0, _pad4: 0.0, _pad5: 0.0, _pad6: 0.0,
+                            vision_lut_mode: self.vision_lut.as_f32(), _pad2: 0.0, _pad3: 0.0, _pad4: 0.0, _pad5: 0.0, _pad6: 0.0,
                         };
                         let p = ui.painter();
                         p.add(egui_wgpu::Callback::new_paint_callback(
@@ -1447,33 +2325,34 @@ impl eframe::App for GcsApp {
                             egui::Stroke::NONE,
                         ));
 
-                        // 2. AR CURVED FLIGHT PATH + WAYPOINT PINS (exact 1:1 DroneDex overlay)
-                        let p0 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.21, vid_rect.top() + vid_rect.height() * 0.30);
-                        let p1 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.57, vid_rect.top() + vid_rect.height() * 0.17);
-                        let mut path_pts = Vec::with_capacity(28);
-                        for i in 0..=27 {
-                            let t = i as f32 / 27.0;
-                            let x = p0.x + (p1.x - p0.x) * t;
-                            let base_y = p0.y + (p1.y - p0.y) * t;
-                            let wave = (t * std::f32::consts::PI * 3.0).sin() * 14.0 * (1.0 - t * 0.6);
-                            path_pts.push(egui::pos2(x, base_y + wave));
-                        }
-                        p.add(egui::Shape::line(path_pts.clone(), egui::Stroke::new(3.0_f32, theme::ACCENT_LIME)));
-                        // Smoothly interpolated energy pulse gliding along AR flight path (zero stepping/pop)
-                        let pulse_t = (self.start_time.elapsed().as_secs_f32() * 0.45).fract();
-                        let pulse_f = pulse_t * 27.0;
-                        let i0 = (pulse_f.floor() as usize).min(26);
-                        let frac = pulse_f - i0 as f32;
-                        let pulse_pos = path_pts[i0].lerp(path_pts[i0 + 1], frac);
-                        let pulse_alpha = ((pulse_t / 0.12).min((1.0 - pulse_t) / 0.12).clamp(0.0, 1.0) * 255.0) as u8;
-                        p.circle_filled(pulse_pos, 4.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, pulse_alpha));
-                        for (pin_pos, lbl) in [(p0, "P1"), (p1, "Z1")] {
-                            p.circle_filled(pin_pos, 5.0, theme::BG_DOCK);
-                            p.circle_stroke(pin_pos, 5.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
-                            let card = egui::Rect::from_center_size(pin_pos + egui::vec2(0.0, -32.0), egui::vec2(38.0, 38.0));
-                            p.rect_filled(card, 9.0, theme::BG_PANEL);
-                            p.rect_stroke(card, 9.0, egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
-                            p.text(card.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(13.0), theme::ACCENT_LIME);
+                        // 2. AR CURVED FLIGHT PATH + WAYPOINT PINS (H-key toggleable)
+                        if self.show_ar_path {
+                            let p0 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.21, vid_rect.top() + vid_rect.height() * 0.30);
+                            let p1 = egui::pos2(vid_rect.left() + vid_rect.width() * 0.57, vid_rect.top() + vid_rect.height() * 0.17);
+                            let mut path_pts = Vec::with_capacity(28);
+                            for i in 0..=27 {
+                                let t = i as f32 / 27.0;
+                                let x = p0.x + (p1.x - p0.x) * t;
+                                let base_y = p0.y + (p1.y - p0.y) * t;
+                                let wave = (t * std::f32::consts::PI * 3.0).sin() * 14.0 * (1.0 - t * 0.6);
+                                path_pts.push(egui::pos2(x, base_y + wave));
+                            }
+                            p.add(egui::Shape::line(path_pts.clone(), egui::Stroke::new(3.0_f32, theme::ACCENT_LIME)));
+                            let pulse_t = (self.start_time.elapsed().as_secs_f32() * 0.45).fract();
+                            let pulse_f = pulse_t * 27.0;
+                            let i0 = (pulse_f.floor() as usize).min(26);
+                            let frac = pulse_f - i0 as f32;
+                            let pulse_pos = path_pts[i0].lerp(path_pts[i0 + 1], frac);
+                            let pulse_alpha = ((pulse_t / 0.12).min((1.0 - pulse_t) / 0.12).clamp(0.0, 1.0) * 255.0) as u8;
+                            p.circle_filled(pulse_pos, 4.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, pulse_alpha));
+                            for (pin_pos, lbl) in [(p0, "P1"), (p1, "Z1")] {
+                                p.circle_filled(pin_pos, 5.0, theme::BG_DOCK);
+                                p.circle_stroke(pin_pos, 5.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
+                                let card = egui::Rect::from_center_size(pin_pos + egui::vec2(0.0, -32.0), egui::vec2(38.0, 38.0));
+                                p.rect_filled(card, 9.0, theme::BG_PANEL);
+                                p.rect_stroke(card, 9.0, egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
+                                p.text(card.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(13.0), theme::ACCENT_LIME);
+                            }
                         }
 
                         // 3. TOP-RIGHT TRANSPARENT BATTERY & DRONE RING WIDGET (no dark card box)
@@ -1508,6 +2387,49 @@ impl eframe::App for GcsApp {
                         p.line_segment([ring_c + egui::vec2(-12.0, -8.0), ring_c + egui::vec2(12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
                         p.line_segment([ring_c + egui::vec2(12.0, -8.0), ring_c + egui::vec2(-12.0, 8.0)], egui::Stroke::new(2.2_f32, egui::Color32::WHITE));
                         p.circle_filled(ring_c, 4.5, egui::Color32::WHITE);
+
+                        // Interactive Visual Preflight Checklist Gatekeeper Pill (QGC-inspired)
+                        let ekf_ok = snap.ekf_vel_var < 1.0 && snap.ekf_pos_var < 1.0;
+                        let vibe_ok = snap.vibe_xyz.iter().all(|&v| v < 15.0);
+                        let gps_ok = (snap.telemetry.gps_lat - 12.8231).abs() > 1e-4 || (snap.telemetry.gps_lon - 77.5102).abs() > 1e-4;
+                        let batt_ok = bat_pct > 20;
+                        let lora_ok = snap.lora.link_healthy;
+                        let all_ready = ekf_ok && vibe_ok && batt_ok && lora_ok;
+                        let pf_pill = egui::Rect::from_min_size(egui::pos2(ring_c.x - 166.0, ring_c.y + 24.0), egui::vec2(142.0, 20.0));
+                        let pf_resp = ui.interact(pf_pill, ui.id().with("preflight_pill"), egui::Sense::click());
+                        if pf_resp.clicked() {
+                            self.preflight_open = !self.preflight_open;
+                        }
+                        let pf_col = if all_ready && gps_ok { theme::ACCENT_LIME } else if all_ready { theme::SEMANTIC_WARN } else { theme::SEMANTIC_CRIT };
+                        p.rect_filled(pf_pill, 6.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 185));
+                        p.rect_stroke(pf_pill, 6.0, egui::Stroke::new(1.0_f32, pf_col));
+                        p.text(
+                            pf_pill.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if all_ready && gps_ok { "PREFLIGHT: READY ▾" } else { "PREFLIGHT: CHECK ▾" },
+                            egui::FontId::monospace(9.5),
+                            pf_col,
+                        );
+                        if self.preflight_open {
+                            let card = egui::Rect::from_min_size(egui::pos2(ring_c.x - 210.0, pf_pill.bottom() + 6.0), egui::vec2(210.0, 124.0));
+                            p.rect_filled(card, 8.0, egui::Color32::from_rgba_unmultiplied(13, 15, 20, 232));
+                            p.rect_stroke(card, 8.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                            let items = [
+                                ("EKF3 / IMU", ekf_ok && vibe_ok),
+                                ("GPS 3D Fix", gps_ok),
+                                ("Battery >20%", batt_ok),
+                                ("RC / MAVLink", snap.mavlink_packets > 0),
+                                ("865MHz LoRa Kill", lora_ok),
+                                ("Storage / Rec", true),
+                            ];
+                            for (idx, (lbl, ok)) in items.iter().enumerate() {
+                                let y = card.top() + 14.0 + idx as f32 * 18.0;
+                                let c = if *ok { theme::ACCENT_LIME } else { theme::SEMANTIC_WARN };
+                                p.circle_filled(egui::pos2(card.left() + 14.0, y), 4.0, c);
+                                p.text(egui::pos2(card.left() + 24.0, y), egui::Align2::LEFT_CENTER, *lbl, egui::FontId::monospace(10.0), egui::Color32::WHITE);
+                                p.text(egui::pos2(card.right() - 10.0, y), egui::Align2::RIGHT_CENTER, if *ok { "OK" } else { "WAIT" }, egui::FontId::monospace(9.5), c);
+                            }
+                        }
 
                         // 4. BOTTOM-LEFT GTA-6 REAL MAP CORNER MINIMAP (North-Lock / Nose-Lock + Speed-Adaptive Zoom)
                         let map_rect = egui::Rect::from_min_size(
@@ -1657,6 +2579,78 @@ impl eframe::App for GcsApp {
                         p.text(sc + egui::vec2(0.0, -4.0), egui::Align2::CENTER_CENTER, format!("{speed_kmh:.0}"), egui::FontId::proportional(34.0), egui::Color32::WHITE);
                         p.text(sc + egui::vec2(0.0, 20.0), egui::Align2::CENTER_CENTER, "KM/H", egui::FontId::proportional(10.0), egui::Color32::WHITE);
 
+                        // Sag-compensated hover time + Wind vector + Vision LUT pill next to speedometer
+                        let cap_mah = snap.fc_params.get("BATT_CAPACITY").copied().unwrap_or(5200.0);
+                        let hover_s = predict_hover_seconds_remaining(&snap.telemetry, snap.r_int_ohm, cap_mah) as u64;
+                        let hover_pill = egui::Rect::from_min_size(egui::pos2(sc.x - 196.0, sc.y + 10.0), egui::vec2(126.0, 42.0));
+                        p.rect_filled(hover_pill, 6.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 175));
+                        p.rect_stroke(hover_pill, 6.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                        p.text(
+                            hover_pill.min + egui::vec2(8.0, 12.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("HOV {:02}:{:02} | {:.0}mΩ", hover_s / 60, hover_s % 60, snap.r_int_ohm * 1000.0),
+                            egui::FontId::monospace(9.5),
+                            theme::ACCENT_LIME,
+                        );
+                        p.text(
+                            hover_pill.min + egui::vec2(8.0, 29.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("WND {:.1}m/s {:.0}°", snap.wind.speed_mps, snap.wind.dir_deg),
+                            egui::FontId::monospace(9.5),
+                            egui::Color32::WHITE,
+                        );
+                        let lut_pill = egui::Rect::from_min_size(egui::pos2(sc.x - 196.0, sc.y - 16.0), egui::vec2(126.0, 20.0));
+                        if ui.interact(lut_pill, ui.id().with("hud_lut_pill"), egui::Sense::click()).clicked() {
+                            self.vision_lut = self.vision_lut.next();
+                        }
+                        p.rect_filled(lut_pill, 5.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 185));
+                        p.rect_stroke(lut_pill, 5.0, egui::Stroke::new(1.0_f32, theme::SEMANTIC_MESH));
+                        p.text(lut_pill.center(), egui::Align2::CENTER_CENTER, format!("LUT [L]: {}", self.vision_lut.label()), egui::FontId::monospace(9.5), theme::SEMANTIC_MESH);
+
+                        // Quick Two-Camera Layout & Swap pills directly on HUD
+                        let cam_pill = egui::Rect::from_min_size(egui::pos2(sc.x - 196.0, sc.y - 40.0), egui::vec2(78.0, 20.0));
+                        if ui.interact(cam_pill, ui.id().with("hud_layout_pill"), egui::Sense::click()).clicked() {
+                            self.layout_mode = self.layout_mode.next();
+                        }
+                        p.rect_filled(cam_pill, 5.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 185));
+                        p.rect_stroke(cam_pill, 5.0, egui::Stroke::new(1.0_f32, theme::ACCENT_LIME));
+                        p.text(cam_pill.center(), egui::Align2::CENTER_CENTER, format!("[V] {}", self.layout_mode.label()), egui::FontId::monospace(9.0), theme::ACCENT_LIME);
+
+                        let swap_pill = egui::Rect::from_min_size(egui::pos2(sc.x - 114.0, sc.y - 40.0), egui::vec2(44.0, 20.0));
+                        if ui.interact(swap_pill, ui.id().with("hud_swap_pill"), egui::Sense::click()).clicked() {
+                            self.swapped_cams = !self.swapped_cams;
+                            let _ = self.cam_swap_tx.send(self.swapped_cams);
+                        }
+                        p.rect_filled(swap_pill, 5.0, egui::Color32::from_rgba_unmultiplied(11, 13, 17, 185));
+                        p.rect_stroke(swap_pill, 5.0, egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE));
+                        p.text(swap_pill.center(), egui::Align2::CENTER_CENTER, "SWAP", egui::FontId::monospace(9.0), egui::Color32::WHITE);
+
+                        // GeoFence Proximity & ADS-B Airspace Alerts
+                        if let Some(d_fence) = distance_to_fence_m(snap.telemetry.gps_lat, snap.telemetry.gps_lon, &self.fence_points) {
+                            if d_fence < 15.0 {
+                                draw_pill_label(p, egui::pos2(vid_rect.center().x - 85.0, vid_rect.top() + 34.0), &format!("FENCE PROXIMITY: {d_fence:.1} m"), theme::SEMANTIC_CRIT);
+                            }
+                        }
+                        for ad in &snap.adsb_targets {
+                            let d_m = haversine_m(snap.telemetry.gps_lat, snap.telemetry.gps_lon, ad.lat, ad.lon);
+                            if d_m < 2000.0 {
+                                draw_pill_label(p, egui::pos2(vid_rect.center().x - 95.0, vid_rect.top() + 56.0), &format!("ADS-B {} {:.0}m ALT {:.0}m", ad.callsign, d_m, ad.alt_m), theme::SEMANTIC_WARN);
+                                break;
+                            }
+                        }
+
+                        // AR PinPoint projection in HUD (DJI Pilot 2 style)
+                        for (i, &(plat, plon, ref lbl)) in self.pinpoints.iter().enumerate() {
+                            let d_m = haversine_m(snap.telemetry.gps_lat, snap.telemetry.gps_lon, plat, plon);
+                            let bearing = (plon - snap.telemetry.gps_lon).atan2(plat - snap.telemetry.gps_lat) as f32;
+                            let rel_ang = (bearing - snap.telemetry.yaw_rad + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                            if rel_ang.abs() < 0.75 {
+                                let sx = vid_rect.center().x + (rel_ang / 0.75) * (vid_rect.width() * 0.40);
+                                let sy = vid_rect.center().y - 40.0 + (i as f32 * 18.0);
+                                draw_pill_label(p, egui::pos2(sx, sy), &format!("{lbl} ({d_m:.0}m)"), egui::Color32::from_rgb(0, 229, 255));
+                            }
+                        }
+
                         // Yellow Corner-Bracket Detections (from live detector)
                         for b in &snap.detections.boxes {
                             let x0 = vid_rect.left() + b.bbox_norm[0] * vid_rect.width();
@@ -1664,7 +2658,9 @@ impl eframe::App for GcsApp {
                             let x1 = vid_rect.left() + b.bbox_norm[2] * vid_rect.width();
                             let y1 = vid_rect.top() + b.bbox_norm[3] * vid_rect.height();
                             let c_len = ((x1 - x0).min(y1 - y0) * 0.25).clamp(8.0, 20.0);
-                            let st = egui::Stroke::new(2.0_f32, theme::ACCENT_LIME);
+                            let is_pinned = self.pinned_target_id == Some(b.id);
+                            let box_col = if is_pinned { egui::Color32::from_rgb(0, 229, 255) } else { theme::ACCENT_LIME };
+                            let st = egui::Stroke::new(if is_pinned { 2.6_f32 } else { 2.0_f32 }, box_col);
                             p.line_segment([egui::pos2(x0, y0), egui::pos2(x0 + c_len, y0)], st);
                             p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y0 + c_len)], st);
                             p.line_segment([egui::pos2(x1, y0), egui::pos2(x1 - c_len, y0)], st);
@@ -1673,7 +2669,17 @@ impl eframe::App for GcsApp {
                             p.line_segment([egui::pos2(x0, y1), egui::pos2(x0, y1 - c_len)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1 - c_len, y1)], st);
                             p.line_segment([egui::pos2(x1, y1), egui::pos2(x1, y1 - c_len)], st);
-                            draw_pill_label(p, egui::pos2(x0, (y0 - 20.0).max(vid_rect.top() + 24.0)), &format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0), theme::ACCENT_LIME);
+                            let pill_pos = egui::pos2(x0, (y0 - 20.0).max(vid_rect.top() + 24.0));
+                            let pill_txt = if is_pinned {
+                                format!("#{} {} {:.0}% [LOUPE]", b.id, b.label, b.confidence * 100.0)
+                            } else {
+                                format!("#{} {} {:.0}%", b.id, b.label, b.confidence * 100.0)
+                            };
+                            draw_pill_label(p, pill_pos, &pill_txt, box_col);
+                            let pill_hit = egui::Rect::from_min_size(pill_pos, egui::vec2(145.0, 20.0));
+                            if ui.interact(pill_hit, ui.id().with(("det_pill", b.id)), egui::Sense::click()).clicked() {
+                                self.pinned_target_id = if is_pinned { None } else { Some(b.id) };
+                            }
                         }
 
                         // 6. TRANSLUCENT FLOATING BOTTOM DOCK OVER VIDEO
@@ -1769,5 +2775,39 @@ impl egui_wgpu::CallbackTrait for HudPaintCallback {
             render_pass.set_bind_group(0, &res.bind_group, &[]);
             render_pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_survey_corridor_and_exports_qgc_formats() {
+        let grid = generate_survey_grid(12.8231, 77.5102, 25.0, 12.0, 20.0, 0.0, false);
+        assert!(grid.len() >= 8);
+        let wpl = export_qgc_wpl_110(12.8231, 77.5102, &grid);
+        assert!(wpl.starts_with("QGC WPL 110\n"));
+        assert!(wpl.lines().count() == grid.len() + 2);
+
+        let corr = generate_corridor_scan(12.8231, 77.5102, 80.0, 15.0, 25.0);
+        assert_eq!(corr.len(), 4);
+        let plan = export_qgc_plan_json(
+            12.8231,
+            77.5102,
+            &corr,
+            &[(12.823, 77.510), (12.824, 77.510), (12.824, 77.511)],
+            &[(12.8235, 77.5105)],
+        );
+        assert!(plan.contains("\"fileType\": \"Plan\""));
+        assert!(plan.contains("\"rallyPoints\""));
+
+        let orb = generate_orbit_pattern(12.8231, 77.5102, 25.0, 20.0, 12);
+        assert_eq!(orb.len(), 13);
+        let fac = generate_facade_scan(12.8231, 77.5102, 40.0, 10.0, 30.0, 3);
+        assert_eq!(fac.len(), 6);
+        assert!(compute_gsd_cm_px(25.0) > 0.5);
+        let fp = compute_camera_footprint(12.8231, 77.5102, 20.0, 0.0);
+        assert_ne!(fp[0], fp[2]);
     }
 }

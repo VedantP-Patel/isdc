@@ -17,7 +17,7 @@ struct HudUniforms {
     has_cam2: f32,
     layout_mode: f32,     // 0=PiP, 1=SplitH, 2=SplitV, 3=Focus70/30, 4=Cam1Only, 5=Cam2Only
     upscaler_mode: f32,   // 0=Linear, 1=RCAS, 2=12-Tap EASU+RCAS
-    _pad1: f32,
+    vision_lut_mode: f32, // 0=TrueColor, 1=CamoEdgeBoost, 2=Ironbow, 3=NightAmp
     _pad2: f32,
     _pad3: f32,
     _pad4: f32,
@@ -52,17 +52,6 @@ fn mars_fallback(uv: vec2<f32>, t: f32) -> vec3<f32> {
     return vec3<f32>(0.14, 0.09, 0.08) + vec3<f32>(0.08, 0.04, 0.03) * (n1 * 0.7 + n2 * 0.3);
 }
 
-fn cover_uv(uv: vec2<f32>, box_aspect: f32, tex_dims: vec2<u32>) -> vec2<f32> {
-    let tex_aspect = f32(max(tex_dims.x, 1u)) / f32(max(tex_dims.y, 1u));
-    var out_uv = uv;
-    if (box_aspect > tex_aspect) {
-        out_uv.y = (uv.y - 0.5) * (tex_aspect / box_aspect) + 0.5;
-    } else {
-        out_uv.x = (uv.x - 0.5) * (box_aspect / tex_aspect) + 0.5;
-    }
-    return clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
-}
-
 fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f32) -> vec3<f32> {
     let c = textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
     if (u.upscaler_mode < 0.5 || sharp <= 0.01) {
@@ -79,7 +68,6 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
 
     var base = c;
     if (u.upscaler_mode > 1.5) {
-        // Directional edge-preserving interpolation (no flat blur!)
         let gx = abs(dot(e - w, luma_w));
         let gy = abs(dot(s - n, luma_w));
         let edge_dir = select(0.5 * (n + s), 0.5 * (e + w), gy > gx);
@@ -87,7 +75,6 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
         base = mix(c, edge_dir, is_edge * 0.25);
     }
 
-    // Crisp halo-free RCAS
     let edge_gate = smoothstep(0.04, 0.15, local_contrast);
     let mn = min(c, min(min(n, s), min(e, w)));
     let mx = max(c, max(max(n, s), max(e, w)));
@@ -95,24 +82,37 @@ fn fsr_easu_rcas(tex: texture_2d<f32>, tuv: vec2<f32>, dims: vec2<u32>, sharp: f
     return clamp(base + high_pass * (sharp * 0.28 * edge_gate), mn, mx);
 }
 
+fn contain_sample(tex: texture_2d<f32>, uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool) -> vec3<f32> {
+    let dims = textureDimensions(tex);
+    let tex_aspect = f32(max(dims.x, 1u)) / f32(max(dims.y, 1u));
+    var out_uv = uv;
+    if (box_aspect > tex_aspect) {
+        out_uv.x = (uv.x - 0.5) * (box_aspect / tex_aspect) + 0.5;
+    } else {
+        out_uv.y = (uv.y - 0.5) * (tex_aspect / box_aspect) + 0.5;
+    }
+    if (out_uv.x < 0.0 || out_uv.x > 1.0 || out_uv.y < 0.0 || out_uv.y > 1.0) {
+        return vec3<f32>(0.03, 0.04, 0.06);
+    }
+    let tuv = clamp(out_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+    if (fast_pip) {
+        return textureSampleLevel(tex, cam_samp, tuv, 0.0).rgb;
+    }
+    return fsr_easu_rcas(tex, tuv, dims, sharp);
+}
+
 fn sample_cam1(uv: vec2<f32>, box_aspect: f32, sharp: f32) -> vec3<f32> {
     if (u.has_cam1 < 0.5) {
         return mars_fallback(uv, u.time_sec);
     }
-    let dims = textureDimensions(cam1_tex);
-    return fsr_easu_rcas(cam1_tex, cover_uv(uv, box_aspect, dims), dims, sharp);
+    return contain_sample(cam1_tex, uv, box_aspect, sharp, false);
 }
 
 fn sample_cam2(uv: vec2<f32>, box_aspect: f32, sharp: f32, fast_pip: bool) -> vec3<f32> {
     if (u.has_cam2 < 0.5) {
         return vec3<f32>(0.06, 0.08, 0.11);
     }
-    let dims = textureDimensions(cam2_tex);
-    let tuv = cover_uv(uv, box_aspect, dims);
-    if (fast_pip) {
-        return textureSampleLevel(cam2_tex, cam_samp, tuv, 0.0).rgb;
-    }
-    return fsr_easu_rcas(cam2_tex, tuv, dims, sharp);
+    return contain_sample(cam2_tex, uv, box_aspect, sharp, fast_pip);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -195,6 +195,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             col = sample_cam2(uv, aspect, u.rcas_sharpness, false);
         } else {
             col = sample_cam1(uv, aspect, u.rcas_sharpness);
+        }
+
+        // GPU Vision LUTs (0=TrueColor, 1=Camo Edge-Boost, 2=Ironbow False-Color, 3=Night-Amp)
+        let lut_m = i32(round(u.vision_lut_mode));
+        if (lut_m == 1) {
+            let luma = dot(col, vec3<f32>(0.299, 0.587, 0.114));
+            let chroma = col - vec3<f32>(luma);
+            let boost_luma = clamp((luma - 0.5) * 1.45 + 0.5, 0.0, 1.0);
+            col = clamp(vec3<f32>(boost_luma) + chroma * 1.65, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else if (lut_m == 2) {
+            let t = clamp(dot(col, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+            let r = smoothstep(0.25, 0.75, t);
+            let g = smoothstep(0.55, 1.0, t);
+            let b = sin(t * 3.14159) * 0.55 * (1.0 - smoothstep(0.65, 1.0, t));
+            col = vec3<f32>(r, g, b);
+        } else if (lut_m == 3) {
+            let t = clamp(pow(dot(col, vec3<f32>(0.299, 0.587, 0.114)), 0.65) * 1.35, 0.0, 1.0);
+            col = vec3<f32>(t * 0.18, t, t * 0.35);
         }
 
         // Modern Fighter-Jet / Game-Grade Vector HUD (Ace Combat 7 / F-35 / Star Citizen style)

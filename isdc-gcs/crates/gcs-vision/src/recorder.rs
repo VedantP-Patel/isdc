@@ -73,3 +73,40 @@ impl FlightRecorder {
         self.tx.push(rec).is_ok()
     }
 }
+
+/// Formats one `.srt` telemetry subtitle block (DJI/MP playback compatible).
+pub fn format_srt_cue(seq: usize, sec_start: u64, t: &NormalizedTelemetry, wind_mps: f32, det_count: usize) -> String {
+    let format_ts = |s: u64| -> String {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        let sec = s % 60;
+        format!("{h:02}:{m:02}:{sec:02},000")
+    };
+    let speed_kmh = (t.vx_mps * t.vx_mps + t.vy_mps * t.vy_mps).sqrt() * 3.6;
+    format!(
+        "{seq}\n{} --> {}\nAGL {:.1}ft | {:.0}km/h | GPS {:.5},{:.5} | BATT {:.1}V ({}%) | WIND {:.1}m/s | DET {}\n\n",
+        format_ts(sec_start),
+        format_ts(sec_start + 1),
+        t.agl_ft,
+        speed_kmh,
+        t.gps_lat,
+        t.gps_lon,
+        t.battery_v,
+        t.battery_remaining_pct,
+        wind_mps,
+        det_count
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_valid_srt_telemetry_cue() {
+        let t = NormalizedTelemetry::default();
+        let cue = format_srt_cue(1, 65, &t, 4.2, 3);
+        assert!(cue.contains("00:01:05,000 --> 00:01:06,000"));
+        assert!(cue.contains("WIND 4.2m/s | DET 3"));
+    }
+}

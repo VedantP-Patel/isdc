@@ -12,9 +12,9 @@ Every ground laptop runs the exact same self-contained native binary (`isdc-gcs.
 | **0. Protocol** | `crates/gcs-protocol` | 8-byte `bytemuck::Pod` `WireHeader`, capability beacons, telemetry, LoRa interlock frames. |
 | **1. Multipath Mesh** | `crates/gcs-mesh` | Per-NIC `socket2` multicast (`239.255.42.99:42099`) for APIPA `169.254.x.x` + Wi-Fi, $O(1)$ 256-slot sliding bitmask dedup. |
 | **2. Scheduler** | `crates/gcs-scheduler` | Win32 `GetSystemPowerStatus` probe, 3-way `PowerProfile`, deterministic 500 ms workload auction. |
-| **3. Vision & Post-Proc** | `crates/gcs-vision` | Dual-cam split priority (FPV zero-queue vs Nadir 48×36 2D-corner/camo AI + 4x loupe), USB Phone Bridge (`adb reverse tcp:8088`), wait-free `rtrb` recorder, Mars/Solar post-processing. |
+| **3. Vision & Post-Proc** | `crates/gcs-vision` | Dual-cam split priority (FPV zero-queue vs Nadir 48×36 2D-corner/camo AI + `TemporalBoxSmoother` IoU tracking + clickable 4x loupe), USB Phone Bridge (`adb reverse tcp:8088`), wait-free `rtrb` recorder + `.srt` telemetry subtitles, Mars/Solar post-processing. |
 | **4. Edge RPi** | `edge-rpi/` | `/proc/device-tree/model` silicon probe (`v4l2h264enc` on RPi 4B vs NEON `x264enc` + FEC on RPi 5), Mode A/B RF switching. |
-| **5. UI, Map, Autopilot, LoRa** | `gcs-ui`, `gcs-autopilot`, `gcs-lora-bridge`, `firmware/` | Edge-to-edge WGPU/egui HUD + WGSL EASU/RCAS, GTA-6 real-map minimap & offline area downloader (`./isdc_map_cache/`), ArduPilot/PX4 normalization, IN865 SX1262 kill switch. |
+| **5. UI, Map, Autopilot, LoRa** | `gcs-ui`, `gcs-autopilot`, `gcs-lora-bridge`, `firmware/` | Edge-to-edge WGPU/egui HUD + aspect-preserved `contain_sample` WGSL EASU/RCAS + GPU LUTs (`Camo+`, `Ironbow`, `Night+`), GTA-6 real-map minimap & offline downloader, Survey/Corridor/Orbit/Facade + `QGC WPL 110`/`.plan` planner, Mission Planner XML param dictionary, Live MAVLink Inspector, Volt-Divider Calibrator, `.bin`/`.ulg` DataFlash scanner, IN865 SX1262 kill switch. |
 
 ## 3. RC-First & ISDC 2027 Competition Safety
 - Primary flight control is via the **physical Radio Controller (RC Transmitter)**.
