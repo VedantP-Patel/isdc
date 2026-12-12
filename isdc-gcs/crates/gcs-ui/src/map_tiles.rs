@@ -430,15 +430,12 @@ pub fn draw_slippy_map_ex(
                         egui::pos2(c.x + lx * cos_r - ly * sin_r, c.y + lx * sin_r + ly * cos_r)
                     };
                     let mut mesh = egui::Mesh::with_texture(tex.id());
-                    mesh.add_rect_with_uv(
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                    mesh.vertices[0].pos = rot_pt(lx0, ly0);
-                    mesh.vertices[1].pos = rot_pt(lx1, ly0);
-                    mesh.vertices[2].pos = rot_pt(lx1, ly1);
-                    mesh.vertices[3].pos = rot_pt(lx0, ly1);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx0, ly0), uv: egui::pos2(0.0, 0.0), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx1, ly0), uv: egui::pos2(1.0, 0.0), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx1, ly1), uv: egui::pos2(1.0, 1.0), color: egui::Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(lx0, ly1), uv: egui::pos2(0.0, 1.0), color: egui::Color32::WHITE });
                     mp.add(egui::Shape::mesh(mesh));
                     any_drawn = true;
                 }

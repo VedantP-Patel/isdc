@@ -1439,7 +1439,18 @@ impl eframe::App for GcsApp {
                         // GTA-style speed-adaptive zoom out as velocity increases
                         let target_scale = (1.0 - (speed_smooth / 65.0).clamp(0.0, 0.45)).clamp(0.55, 1.0);
                         let map_scale = self.map_scale_spring.step(target_scale, dt, 6.0, reduced_motion);
-                        let target_rot = if self.map_nose_up { -snap.telemetry.yaw_rad } else { 0.0 };
+                        let target_rot = if self.map_nose_up {
+                            let mut delta = (-snap.telemetry.yaw_rad - self.map_rot_spring.value) % std::f32::consts::TAU;
+                            if delta > std::f32::consts::PI {
+                                delta -= std::f32::consts::TAU;
+                            }
+                            if delta < -std::f32::consts::PI {
+                                delta += std::f32::consts::TAU;
+                            }
+                            self.map_rot_spring.value + delta
+                        } else {
+                            0.0
+                        };
                         let map_rot = self.map_rot_spring.step(target_rot, dt, 10.0, reduced_motion);
 
                         draw_slippy_map_ex(
